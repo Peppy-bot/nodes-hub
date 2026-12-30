@@ -15,7 +15,7 @@ the wire. It serves the [Rerun](https://rerun.io) web viewer (Rerun 0.41.0) and 
 - the planning scene of `motion_planning:v1`: each object as its shapes, with its id as a
   label ("(carried)" after the id of an object that an arm carries), each attached
   object at the grasp point of the arm that carries it, a see-through shell of the
-  scene's clearance around each shape, and the pairs allowed to touch;
+  configured world clearance around each shape, and the pairs allowed to touch;
 - a log of each change of the planning scene between two reads ("added brain/lime_1",
   "attached brain/lime_1 to openarm_right_tcp").
 
@@ -91,10 +91,14 @@ In the 3D view, each kind of thing has its own look:
 | grey shapes, with orange fingers | the robot's links |
 | green shape, with its id | an object of the planning scene |
 | magenta shape, with its id and "(carried)" | an object that an arm carries, at that arm's grasp point |
-| red wireframe | the scene's clearance around a shape of the planning scene |
+| red wireframe | the configured world clearance around a shape of the planning scene |
 | see-through blue cubes | the planner's voxel map |
 | light blue points | the camera's depth samples |
 | three axes and a yellow line | an arm's grasp point and the trail of its past positions |
+
+The change log reports changes to `world_clearance_m` and `self_clearance_m` separately.
+The red wireframe shows `world_clearance_m` from `get_planning_scene`. A request's
+`link_clearances` apply only to that plan or check and leave the scene unchanged.
 
 To hide a kind, open the left panel and click the eye of its entity under the view
 `Robot`: `world/planner/map` for the cubes, `world/camera/points` for the points,

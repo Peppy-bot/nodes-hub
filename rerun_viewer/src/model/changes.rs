@@ -17,7 +17,8 @@ pub enum SceneChange {
     Detached { id: String, link: String },
     PairAllowed(String, String),
     PairDropped(String, String),
-    ClearanceChanged { from: f64, to: f64 },
+    WorldClearanceChanged { from: f64, to: f64 },
+    SelfClearanceChanged { from: f64, to: f64 },
 }
 
 impl fmt::Display for SceneChange {
@@ -31,15 +32,18 @@ impl fmt::Display for SceneChange {
             Self::Detached { id, link } => write!(f, "detached {id} from {link}"),
             Self::PairAllowed(a, b) => write!(f, "allowed {a} to touch {b}"),
             Self::PairDropped(a, b) => write!(f, "stopped allowing {a} to touch {b}"),
-            Self::ClearanceChanged { from, to } => {
-                write!(f, "clearance changed from {from} m to {to} m")
+            Self::WorldClearanceChanged { from, to } => {
+                write!(f, "world clearance changed from {from} m to {to} m")
+            }
+            Self::SelfClearanceChanged { from, to } => {
+                write!(f, "self clearance changed from {from} m to {to} m")
             }
         }
     }
 }
 
 /// The changes that take the scene `old` to the scene `new`, the objects in the order
-/// of their ids, then the allowed pairs, then the clearance. An object that a link
+/// of their ids, then the allowed pairs, then the clearances. An object that a link
 /// starts to carry is attached, not removed; one that a link stops carrying is
 /// detached, and also removed when the scene no longer holds it.
 pub fn scene_changes(old: &PlanningScene, new: &PlanningScene) -> Vec<SceneChange> {
@@ -63,10 +67,16 @@ pub fn scene_changes(old: &PlanningScene, new: &PlanningScene) -> Vec<SceneChang
         changes.extend(object_changes(id, before, after));
     }
     changes.extend(pair_changes(&old.allowed_pairs, &new.allowed_pairs));
-    if old.clearance_m != new.clearance_m {
-        changes.push(SceneChange::ClearanceChanged {
-            from: old.clearance_m,
-            to: new.clearance_m,
+    if old.world_clearance_m != new.world_clearance_m {
+        changes.push(SceneChange::WorldClearanceChanged {
+            from: old.world_clearance_m,
+            to: new.world_clearance_m,
+        });
+    }
+    if old.self_clearance_m != new.self_clearance_m {
+        changes.push(SceneChange::SelfClearanceChanged {
+            from: old.self_clearance_m,
+            to: new.self_clearance_m,
         });
     }
     changes
@@ -169,7 +179,8 @@ mod tests {
             objects,
             attached,
             allowed_pairs: vec![],
-            clearance_m: 0.04,
+            world_clearance_m: 0.04,
+            self_clearance_m: 0.01,
         }
     }
 
@@ -260,26 +271,29 @@ mod tests {
     }
 
     #[test]
-    fn pairs_and_the_clearance_change() {
+    fn pairs_and_the_clearances_change() {
         let before = scene(vec![], vec![]);
         let mut after = before.clone();
         after.allowed_pairs = vec![(
             "brain/lime_1".to_string(),
             "openarm_right_finger".to_string(),
         )];
-        after.clearance_m = 0.05;
+        after.world_clearance_m = 0.05;
+        after.self_clearance_m = 0.0;
         assert_eq!(
             lines(scene_changes(&before, &after)),
             [
                 "allowed brain/lime_1 to touch openarm_right_finger",
-                "clearance changed from 0.04 m to 0.05 m"
+                "world clearance changed from 0.04 m to 0.05 m",
+                "self clearance changed from 0.01 m to 0 m"
             ]
         );
         assert_eq!(
             lines(scene_changes(&after, &before)),
             [
                 "stopped allowing brain/lime_1 to touch openarm_right_finger",
-                "clearance changed from 0.05 m to 0.04 m"
+                "world clearance changed from 0.05 m to 0.04 m",
+                "self clearance changed from 0 m to 0.01 m"
             ]
         );
     }

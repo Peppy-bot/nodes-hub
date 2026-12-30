@@ -20,8 +20,8 @@ use control_core::requested_arms::{common_waypoint_count, place_of_arm, places_i
 use control_core::robot_tree::PlaceError;
 use frame_tree::FrameName;
 use motion_planning_core::{
-    Axis, FollowedFrame, Frame, Goal, GoalError, JointTarget, OrientationTarget, PositionTarget,
-    Reference,
+    Axis, FollowedFrame, Frame, Goal, GoalError, JointTarget, LinkClearance, OrientationTarget,
+    PositionTarget, Reference,
 };
 use peppygen::exposed_actions::motion_planning::plan_cartesian_path;
 use peppygen::exposed_actions::motion_planning::plan_joint_path::{
@@ -185,6 +185,7 @@ pub struct PlanQuery<const N: usize, const K: usize> {
     /// The orientations each arm's path holds, each in a frame of an arm the plan moves at
     /// that arm's place in the plan's arms, or in the robot frame.
     pub path_orientations: PerArm<Vec<HeldOrientation>, K>,
+    pub link_clearances: Vec<LinkClearance>,
     /// How long the plan may take.
     pub time_limit: Duration,
 }
@@ -214,6 +215,7 @@ pub struct CheckQuery<const N: usize, const K: usize> {
     pub starts: ArmStarts<N, K>,
     /// The waypoints after the start of the arms the request names, at least one.
     pub waypoints: Checked<N, K>,
+    pub link_clearances: Vec<LinkClearance>,
 }
 
 /// A plan_cartesian_path goal that parses.
@@ -228,6 +230,7 @@ pub struct CartesianQuery<const N: usize, const K: usize> {
     /// The poses it passes through.
     pub poses: CartesianPoses,
     pub avoid_collisions: bool,
+    pub link_clearances: Vec<LinkClearance>,
 }
 
 /// The poses a Cartesian path passes through: placed in the robot frame by the planner's
@@ -371,6 +374,9 @@ pub fn parse_plan<const N: usize, const K: usize>(
             .map(|c| c.link_name.as_str()),
     )?;
     let named: Vec<&ArmModel<N>> = order.iter().map(|arm| &arms[*arm]).collect();
+    let link_clearances = link_clearances(raw.link_clearances.as_deref(), &named, |entry| {
+        (&entry.link_name, entry.clearance_m)
+    })?;
     let joints = raw
         .goal_joint_constraints
         .iter()
@@ -462,6 +468,7 @@ pub fn parse_plan<const N: usize, const K: usize>(
         order,
         starts,
         arm_goals,
+        link_clearances,
         path_orientations: PerArm::from_fn(|arm| {
             (paths.iter())
                 .filter(|(c, _)| c.arm == arm)
@@ -696,6 +703,14 @@ pub fn parse_cartesian<const N: usize, const K: usize>(
 ) -> Result<CartesianQuery<N, K>, RequestError> {
     let id = place_of_arm("arm_name", &raw.arm_name, &robot_arms(arms)).map(ArmId::new)?;
     let arm = &arms[id];
+    let link_clearances = link_clearances(raw.link_clearances.as_deref(), &[arm], |entry| {
+        (&entry.link_name, entry.clearance_m)
+    })?;
+    if !raw.avoid_collisions && !link_clearances.is_empty() {
+        return Err(RequestError::Rejected(
+            "link_clearances requires collision checks; set avoid_collisions to true or omit link_clearances".to_string(),
+        ));
+    }
     let mut starts = PerArm::from_fn(|_| None);
     starts[id] = start_of(arm, raw.start_joint_positions.as_deref())?;
     let frame = frame_of(arm, &fingers[id], &raw.link_name)
@@ -732,6 +747,7 @@ pub fn parse_cartesian<const N: usize, const K: usize>(
         frame,
         poses,
         avoid_collisions: raw.avoid_collisions,
+        link_clearances,
     })
 }
 
@@ -792,7 +808,40 @@ pub fn parse_check<const N: usize, const K: usize>(
             )
         }
     };
-    Ok(CheckQuery { starts, waypoints })
+    let named: Vec<_> = order.iter().map(|arm| &arms[*arm]).collect();
+    let link_clearances = link_clearances(raw.link_clearances.as_deref(), &named, |entry| {
+        (&entry.link_name, entry.clearance_m)
+    })?;
+    Ok(CheckQuery {
+        starts,
+        waypoints,
+        link_clearances,
+    })
+}
+
+fn link_clearances<const N: usize, T>(
+    entries: Option<&[T]>,
+    named: &[&ArmModel<N>],
+    fields: impl Fn(&T) -> (&str, f64),
+) -> Result<Vec<LinkClearance>, String> {
+    let mut links = Vec::new();
+    for (name, clearance_m) in entries.unwrap_or_default().iter().map(fields) {
+        if !named
+            .iter()
+            .any(|arm| arm.link_names.iter().any(|link| link == name))
+        {
+            return Err(format!(
+                "link_clearances: {}",
+                none_has(named, "link", name, |arm| &arm.link_names)
+            ));
+        }
+        links.push(LinkClearance {
+            link_name: name.to_string(),
+            clearance_m,
+        });
+    }
+    LinkClearance::validate(&links)?;
+    Ok(links)
 }
 
 /// A joint target of a goal, and the arm it constrains.
@@ -1062,10 +1111,11 @@ mod tests {
 
     use peppygen::exposed_actions::motion_planning::plan_joint_path::{
         GoalArmsItem, GoalGoalOrientationConstraintsItem, GoalGoalPositionConstraintsItem,
-        GoalPathOrientationConstraintsItem,
+        GoalLinkClearancesItem, GoalPathOrientationConstraintsItem,
     };
     use peppygen::exposed_services::motion_planning::check_joint_path::{
         CheckJointPathArmsItem, CheckJointPathArmsItemWaypointsItem,
+        CheckJointPathLinkClearancesItem,
     };
 
     use crate::robot::tests::{ARM_DOF, ARMS, LEFT, RIGHT};
@@ -1108,6 +1158,7 @@ mod tests {
             planner: "rrt_connect".to_string(),
             refiner: "none".to_string(),
             allowed_planning_time_s: 1.0,
+            link_clearances: None,
         }
     }
 
@@ -1156,6 +1207,41 @@ mod tests {
         parse_plan(goal, arms(), &fingers, &OPENARM_V2.frame, &in_an_empty_tree).map_err(rejected)
     }
 
+    #[test]
+    fn link_clearances_require_distinct_links_of_the_named_arms_and_valid_distances() {
+        let entry = |link: &str, clearance_m| GoalLinkClearancesItem {
+            link_name: link.to_string(),
+            clearance_m,
+        };
+        let refusal = |entries| {
+            parse(&GoalRequestData {
+                link_clearances: Some(entries),
+                ..goal()
+            })
+            .expect_err("invalid link clearances")
+        };
+        for link in ["openarm_right_ee_link1", "missing"] {
+            let error = refusal(vec![entry(link, 0.0)]);
+            assert!(
+                error.starts_with(&format!("link_clearances: left_arm has no link {link:?}")),
+                "{error}"
+            );
+        }
+        let finger = "openarm_left_ee_link1";
+        let repeated = refusal(vec![entry(finger, 0.005), entry(finger, 0.0)]);
+        assert!(
+            repeated.contains(&format!("repeats link {finger:?}")),
+            "{repeated}"
+        );
+        for invalid in [-0.001, f64::NAN, f64::INFINITY] {
+            let error = refusal(vec![entry(finger, invalid)]);
+            assert!(
+                error.contains(&format!("for {finger:?}: clearance_m is {invalid}")),
+                "{error}"
+            );
+        }
+    }
+
     /// A Cartesian path of the left arm's grasp point through one pose, from where it stands.
     fn cartesian_goal() -> plan_cartesian_path::GoalRequestData {
         plan_cartesian_path::GoalRequestData {
@@ -1169,6 +1255,7 @@ mod tests {
                 orientation: [0.0, 0.0, 0.0, 1.0005],
             }],
             avoid_collisions: true,
+            link_clearances: None,
         }
     }
 
@@ -1698,6 +1785,7 @@ mod tests {
 
     fn path(waypoints: Vec<Vec<f64>>) -> check_joint_path::RequestData {
         check_joint_path::RequestData {
+            link_clearances: None,
             arms: vec![path_of("right_arm", waypoints)],
         }
     }
@@ -1733,17 +1821,31 @@ mod tests {
     #[test]
     fn a_path_of_both_arms_holds_as_many_waypoints_for_each() {
         let both = check_joint_path::RequestData {
+            link_clearances: Some(vec![
+                CheckJointPathLinkClearancesItem {
+                    link_name: "openarm_left_ee_link1".to_string(),
+                    clearance_m: 0.005,
+                },
+                CheckJointPathLinkClearancesItem {
+                    link_name: "openarm_right_link3".to_string(),
+                    clearance_m: 0.03,
+                },
+            ]),
             arms: vec![
                 path_of("right_arm", vec![vec![0.2; ARM_DOF]]),
                 path_of("left_arm", vec![vec![0.1; ARM_DOF]]),
             ],
         };
         let query = parse_check(&both, arms()).expect("a query");
+        assert_eq!(query.link_clearances.len(), 2);
+        assert_eq!(query.link_clearances[0].clearance_m, 0.005);
+        assert_eq!(query.link_clearances[1].clearance_m, 0.03);
         assert_eq!(
             query.waypoints,
             Checked::Every(vec![PerArm::new([[0.1; ARM_DOF], [0.2; ARM_DOF]])])
         );
         let uneven = check_joint_path::RequestData {
+            link_clearances: None,
             arms: vec![
                 path_of("left_arm", vec![vec![0.1; ARM_DOF]]),
                 path_of("right_arm", vec![vec![0.2; ARM_DOF], vec![0.3; ARM_DOF]]),
