@@ -298,9 +298,9 @@ with `resource_unavailable`.
 
 ## Serial devices
 
-The follower and leader adapters are identical USB serial bridges. Install
-`launchers-hub/so101/rules/60-so101.rules` to pin stable
-`/dev/so101_follower` / `/dev/so101_leader` symlinks before first launch.
+The follower and leader adapters are identical USB serial bridges. Run
+`peppy hardware setup so101` before the first launch: it gives them the names
+`/dev/so101_follower` and `/dev/so101_leader`, which stay with them.
 
 ## Shared libraries
 
