@@ -145,7 +145,7 @@ struct CameraLinks {
 /// The depth camera's slots, as the launcher bound them.
 enum CameraSlots {
     /// The camera's slots bound.
-    Linked(CameraLinks),
+    Linked(Box<CameraLinks>),
     /// The camera and geometry slots vacant: the map stays empty.
     Vacant,
     /// Any other binding: the map waits on a camera it cannot read, for the reason
@@ -170,10 +170,10 @@ fn camera_slots(runner: &NodeRunner) -> CameraSlots {
             .collect()
     };
     match (slots.map(|(_, producer)| producer), tree_bound) {
-        ([Some(camera), Some(geometry)], true) => CameraSlots::Linked(CameraLinks {
+        ([Some(camera), Some(geometry)], true) => CameraSlots::Linked(Box::new(CameraLinks {
             camera: camera.clone(),
             geometry: geometry.clone(),
-        }),
+        })),
         ([None, None], _) => CameraSlots::Vacant,
         _ => CameraSlots::Mixed(format!(
             "the launcher binds the planner's {} and leaves its {} vacant; bind camera, \
@@ -721,7 +721,7 @@ fn serve_robot<const N: usize, const D: usize, const K: usize>(
     }
     match slots {
         CameraSlots::Linked(links) => {
-            tokio::spawn(follow_depth(runner.clone(), node.clone(), links));
+            tokio::spawn(follow_depth(runner.clone(), node.clone(), *links));
         }
         CameraSlots::Vacant => info!("{NO_CAMERA}"),
         CameraSlots::Mixed(reason) => {
