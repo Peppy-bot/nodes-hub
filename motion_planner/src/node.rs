@@ -72,7 +72,7 @@ use crate::known_free::{
 use crate::own_body::OwnBody;
 use crate::request::{
     ArmGoals, ArmStarts, CartesianQuery, CheckQuery, PlanQuery, RequestError, listed,
-    parse_cartesian, parse_check, parse_plan,
+    moving_clearances, parse_cartesian, parse_check, parse_plan,
 };
 use crate::robot::{ArmModel, RobotModel, model};
 use crate::scene::{
@@ -2795,7 +2795,6 @@ fn check<const N: usize, const D: usize, const K: usize>(
         waypoints,
         link_clearances,
     } = parse_check(request, &node.arms).map_err(Refusal::Rejected)?;
-    let clearances = node.config.clearances(&link_clearances);
     let latest = node.latest();
     let own = node.own_at(latest.as_ref());
     let snapshot = Snapshot::of(node, latest, own)?;
@@ -2813,7 +2812,10 @@ fn check<const N: usize, const D: usize, const K: usize>(
         .filter(|arm| paths[*arm].is_some())
         .collect();
     let moved: Vec<ArmId> = named.iter().copied().filter(|arm| !still(*arm)).collect();
-    let group = Group::of(if moved.is_empty() { &named } else { &moved });
+    let moving = if moved.is_empty() { &named } else { &moved };
+    let group = Group::of(moving);
+    let link_clearances = moving_clearances(&node.arms, moving, link_clearances);
+    let clearances = node.config.clearances(&link_clearances);
     let check_on = |on: MapOf| {
         match group {
             Group::One(arm) => {
@@ -3625,7 +3627,7 @@ mod tests {
     use occupancy_map::Voxel;
     use peppygen::exposed_actions::motion_planning::plan_joint_path::{
         GoalArmsItem, GoalGoalJointConstraintsItem, GoalGoalOrientationConstraintsItem,
-        GoalGoalPositionConstraintsItem,
+        GoalGoalPositionConstraintsItem, GoalLinkClearancesItem,
     };
     use peppygen::exposed_services::motion_planning::apply_collision_objects::{
         ApplyCollisionObjectsObjectsItem, ApplyCollisionObjectsObjectsItemShapesItem,
@@ -4043,9 +4045,24 @@ mod tests {
         let node = started(&parameters(), false);
         measure_at(&node, SystemTime::UNIX_EPOCH, still());
         let right = elbow_at(RIGHT, 1.3);
-        let taken =
-            admit(&node, &goal_of(&node, &[(RIGHT, right)], &[LEFT])).expect("the goal is taken");
+        let goal = GoalRequestData {
+            link_clearances: Some(
+                [LEFT, RIGHT]
+                    .map(|arm| GoalLinkClearancesItem {
+                        link_name: node.arms[arm].gripper_links[0].clone(),
+                        clearance_m: 0.005,
+                    })
+                    .into(),
+            ),
+            ..goal_of(&node, &[(RIGHT, right)], &[LEFT])
+        };
+        let taken = admit(&node, &goal).expect("the goal is taken");
         let (_, arms, _) = plan(&node, &taken, &AtomicBool::new(false)).expect("a path");
+        assert_eq!(taken.query.link_clearances.len(), 1);
+        assert_eq!(
+            taken.query.link_clearances[0].link_name,
+            node.arms[RIGHT].gripper_links[0]
+        );
         let [moving, held] = arms.as_slice() else {
             panic!("the answer holds both arms: {arms:?}");
         };
@@ -4069,12 +4086,14 @@ mod tests {
         let node = started(&parameters(), false);
         measure_at(&node, SystemTime::UNIX_EPOCH, still());
         let (left, right) = (elbow_at(LEFT, 1.3), elbow_at(RIGHT, 1.3));
-        let beside = check(
-            &node,
-            &paths_of(&[(LEFT, &[ready(LEFT)]), (RIGHT, &[right])]),
-            an_hour_on(),
-        )
-        .expect("an answer");
+        let path = check_joint_path::RequestData {
+            link_clearances: Some(vec![check_joint_path::CheckJointPathLinkClearancesItem {
+                link_name: node.arms[LEFT].gripper_links[0].clone(),
+                clearance_m: 0.005,
+            }]),
+            ..paths_of(&[(LEFT, &[ready(LEFT)]), (RIGHT, &[right])])
+        };
+        let beside = check(&node, &path, an_hour_on()).expect("an answer");
         assert!(beside.clear && beside.clear_waypoints == 1, "{beside:?}");
         let both = check(
             &node,

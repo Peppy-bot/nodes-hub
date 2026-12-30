@@ -393,7 +393,9 @@ finger touching an occupied voxel.
 Other links and held objects keep the configured world clearance. The robot's self
 clearance, the backbone's guard and the shared map stay unchanged. Send the same list
 with `check_joint_path` to check the plan under the same conditions. An empty or omitted
-list uses the configured clearances.
+list uses the configured clearances. A plan or check validates entries for every
+requested arm and applies them to the arms it moves. If every arm stays at its start,
+`check_joint_path` applies the list to all requested arms.
 
 Use `describe_arms` to find the names of the requested arms' links. Name each link once. Send a
 finite distance of zero or more in meters. A Cartesian path with a nonempty list needs

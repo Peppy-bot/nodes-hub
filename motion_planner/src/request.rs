@@ -468,7 +468,7 @@ pub fn parse_plan<const N: usize, const K: usize>(
         order,
         starts,
         arm_goals,
-        link_clearances,
+        link_clearances: moving_clearances(arms, &moving, link_clearances),
         path_orientations: PerArm::from_fn(|arm| {
             (paths.iter())
                 .filter(|(c, _)| c.arm == arm)
@@ -842,6 +842,20 @@ fn link_clearances<const N: usize, T>(
     }
     LinkClearance::validate(&links)?;
     Ok(links)
+}
+
+/// All named arms may have entries. The core checks world clearance for the moving group.
+pub(crate) fn moving_clearances<const N: usize, const K: usize>(
+    arms: &PerArm<ArmModel<N>, K>,
+    moving: &[ArmId],
+    mut links: Vec<LinkClearance>,
+) -> Vec<LinkClearance> {
+    links.retain(|link| {
+        moving
+            .iter()
+            .any(|arm| arms[*arm].link_names.contains(&link.link_name))
+    });
+    links
 }
 
 /// A joint target of a goal, and the arm it constrains.
