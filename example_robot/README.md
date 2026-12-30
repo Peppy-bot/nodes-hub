@@ -30,34 +30,35 @@ host is.
 | `deliberative_planner:v1` | the accelerator | Plans over tens of seconds at ~1 Hz and pushes subgoals back down. |
 | `episode_recorder:v1` | the accelerator | Records what the robot actually did, for later training. |
 
-Between them, each of the three cross-machine mechanisms appears exactly once.
+Between them, each of the three kinds of link that cross a machine boundary
+appears.
 
 - **Producer link.** The planner's `scene` slot is bound to the same camera
   instance the policy reads locally. Both name it identically; neither records
   which machine it runs on.
-- **Pairing.** `deliberation` (in
-  [`pairings-hub`](https://github.com/Peppy-bot/pairings-hub), roles `planner`
-  and `executor`) connects the policy and the planner. It is a pairing rather
-  than two producer links because the relationship is bidirectional and
-  exclusive: each side holds a pinned view of exactly one counterpart.
-- **Observation.** The recorder taps the executor side of that pairing without
-  joining it. It claims no endpoint and emits nothing, so however it behaves it
-  cannot perturb control.
+- **Two-way contract.** `deliberation` (in
+  [`contracts-hub`](https://github.com/Peppy-bot/contracts-hub)) connects the
+  policy and the planner. The policy implements it and gives its situation to
+  every consumer. The planner is its one writer: it sends the subgoals.
+- **Reader.** The recorder consumes the same contract and emits nothing in it.
+  It needs no write access, so however it behaves it cannot perturb control, and
+  it records with a planner or without one.
 
 The policy echoes the subgoal it adopted back to the planner in
 `situation.active_subgoal_id`, so adoption is reported by the side that adopts
 rather than inferred by the side that sent. Delivery is not adoption, and an
 adopted subgoal can lapse on the executor's own staleness bound without the
-planner sending anything. That field is also what lets the recorder, party to
-neither side of the pair, tell a newly adopted subgoal from a redelivery.
+planner sending anything. That field is also what lets the recorder tell a
+newly adopted subgoal from a redelivery.
 
 ### Degradation
 
 The uplink is an enhancement path, not a dependency. A subgoal is authoritative
-for `subgoal_ttl_ms` after the policy adopts it; past that the policy falls back
-to its own local behavior. That bound is the node's own, because an unreachable
-daemon cannot send a dissolution notice, so freshness is never something the
-runtime can promise on the policy's behalf.
+for `subgoal_ttl_ms` after the policy adopts it, and no longer than its planner
+runs: Peppy ends the turn of a planner that stops or crashes. The policy then
+falls back to its own local behavior. The time bound is the node's own, because
+an unreachable daemon cannot say that its planner ended, so freshness is never
+something the runtime can promise on the policy's behalf.
 
 The servo path is local by construction: the launcher places the camera, the
 arm, and the policy on one core node, so no placement choice can put a network

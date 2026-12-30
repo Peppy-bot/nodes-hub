@@ -6,8 +6,10 @@ on it."""
 import asyncio
 
 import peppygen.clock
+from peppygen.consumed_topics.deliberation.subgoal import MessageTarget
 from peppygen.fixtures import harness
-from peppygen.paired_topics.deliberation import subgoal
+from peppygen.fixtures.consumed_topics.deliberation import subgoal
+from peppylib import WriteAccess
 
 from reactive_policy.__main__ import NO_SUBGOAL, SITUATION_RATE_HZ, setup
 
@@ -88,46 +90,69 @@ def test_both_loops_step_on_the_instances_clock_and_each_step_gives_one_situatio
                 await asyncio.wait_for(until(lambda: steps.waits == 1), TIMEOUT_S)
                 steps.release(3)
                 await asyncio.wait_for(until(lambda: steps.waits == 4), TIMEOUT_S)
-            situations = h.mocks.pairings.deliberation.situation
             for _ in range(3):
-                await asyncio.wait_for(situations.next(), TIMEOUT_S)
+                await asyncio.wait_for(
+                    h.emitted.deliberation_situation.next(), TIMEOUT_S
+                )
         finally:
             await h.shutdown()
 
     asyncio.run(scenario())
 
 
+async def situation_at(h, time_ns):
+    """The situation the policy reports at the tick `time_ns` of its clock."""
+    await h.clock.tick(time_ns)
+    while True:
+        report = await asyncio.wait_for(
+            h.emitted.deliberation_situation.next(), TIMEOUT_S
+        )
+        if report.timestamp == time_ns / 1e9:
+            return report
+
+
+async def adopted_subgoal(h, planner) -> int:
+    """Has `planner` send subgoal 1, and returns the time of the first
+    situation that reports it."""
+    await h.clock.tick(FIRST_TICK_NS)
+    commands = await subgoal.Publisher.declare(planner)
+    target = MessageTarget(frame=None, timestamp=None, position=[0.0, 0.0, 0.5])
+    await commands.publish(
+        subgoal.Message(timestamp=0.0, subgoal_id=1, target=target, horizon_s=1.0)
+    )
+    time_ns = FIRST_TICK_NS + TICK_NS
+    while (await situation_at(h, time_ns)).active_subgoal_id == NO_SUBGOAL:
+        time_ns += TICK_NS
+    return time_ns
+
+
 def test_a_subgoal_is_in_force_for_its_lifetime_on_the_instances_clock():
     async def scenario():
         async with harness.start(setup, clock="consumer") as h:
-            deliberation = h.mocks.pairings.deliberation
-
-            async def subgoal_in_force_at(time_ns):
-                """The subgoal the policy reports at `time_ns`."""
-                await h.clock.tick(time_ns)
-                while True:
-                    report = await asyncio.wait_for(
-                        deliberation.situation.next(), TIMEOUT_S
-                    )
-                    if report.timestamp == time_ns / 1e9:
-                        return report.active_subgoal_id
-
-            await h.clock.tick(FIRST_TICK_NS)
-            target = subgoal.MessageTarget(
-                frame=None, timestamp=None, position=[0.0, 0.0, 0.5]
+            planner = await h.devices.deliberation.writer_as(
+                "planner", WriteAccess.WhileLinked
             )
-            await deliberation.subgoal.publish(
-                subgoal.Message(
-                    timestamp=0.0, subgoal_id=1, target=target, horizon_s=1.0
-                )
-            )
-            time_ns = FIRST_TICK_NS + TICK_NS
-            while await subgoal_in_force_at(time_ns) == NO_SUBGOAL:
-                time_ns += TICK_NS
+            time_ns = await adopted_subgoal(h, planner)
             # Adopted during the tick before this one, or during this one.
             adopted_ns = time_ns - TICK_NS
-            assert await subgoal_in_force_at(adopted_ns + SUBGOAL_TTL_NS) == 1
-            lapsed_ns = time_ns + SUBGOAL_TTL_NS + TICK_NS
-            assert await subgoal_in_force_at(lapsed_ns) == NO_SUBGOAL
+            in_force = await situation_at(h, adopted_ns + SUBGOAL_TTL_NS)
+            assert in_force.active_subgoal_id == 1
+            lapsed = await situation_at(h, time_ns + SUBGOAL_TTL_NS + TICK_NS)
+            assert lapsed.active_subgoal_id == NO_SUBGOAL
+
+    asyncio.run(scenario())
+
+
+def test_a_subgoal_ends_with_its_planner():
+    async def scenario():
+        async with harness.start(setup, clock="consumer") as h:
+            planner = await h.devices.deliberation.writer_as(
+                "planner", WriteAccess.WhileLinked
+            )
+            time_ns = await adopted_subgoal(h, planner)
+            await planner.stop()
+            after = await situation_at(h, time_ns + TICK_NS)
+            assert after.active_subgoal_id == NO_SUBGOAL
+            assert after.escalated
 
     asyncio.run(scenario())

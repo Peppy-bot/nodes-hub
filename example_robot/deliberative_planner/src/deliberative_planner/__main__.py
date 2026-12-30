@@ -18,10 +18,12 @@ import asyncio
 
 import peppygen.clock
 from peppygen import NodeBuilder, NodeRunner
+from peppygen.consumed_topics.deliberation import situation
 from peppygen.consumed_topics.scene import video_stream
-from peppygen.paired_topics.deliberation import situation, subgoal
+from peppygen.emitted_topics.deliberation import subgoal
 from peppygen.parameters import Parameters
-from peppylib import CancellationToken
+from peppygen.write_access import deliberation as executor_access
+from peppylib import NoWriteAccess
 
 # Where each subgoal's target stands in the frame of the latest picture, the
 # camera's optical frame, which looks along +Z: on the optical axis, this far
@@ -75,18 +77,11 @@ async def watch_scene(node_runner: NodeRunner, scene: Scene) -> None:
 async def watch_executor(node_runner: NodeRunner, scene: Scene) -> None:
     subscription = await situation.subscribe(node_runner)
 
-    peer = await situation.wait_paired(node_runner)
-    print(
-        f"[deliberative_planner] paired with executor "
-        f"{peer.producer.core_node}/{peer.producer.instance_id}",
-        flush=True,
-    )
-
     while True:
         received = await subscription.next()
         if received is None:
             break
-        _peer, message = received
+        _executor, message = received
         scene.adopted_subgoal_id = message.active_subgoal_id
         if message.escalated:
             scene.escalations += 1
@@ -97,23 +92,23 @@ async def plan(
     node_runner: NodeRunner,
     instance_clock: peppygen.clock.PeppyClock,
     scene: Scene,
-    token: CancellationToken,
 ) -> None:
     """Publishes a subgoal per planning cycle, a step of the instance's
     clock, once a picture has arrived.
 
     Each subgoal's target is a point in the frame of the latest picture, at
     that picture's time, as a planner that reasons from the scene gives it:
-    TARGET_AHEAD_M along the camera's view. Planning starts before the pair is
-    established. Publishing on an unpaired slot is a legal no-op, so there is
-    nothing to synchronize here: the executor receives every subgoal published
-    while the pair is live, and none published before it.
+    TARGET_AHEAD_M along the camera's view. The write access of the executor
+    comes with the link: planning waits for it, and goes on by itself once an
+    executor that stopped is back.
     """
+    executor = executor_access.bound_producer(node_runner)
     publisher = await subgoal.declare_publisher(node_runner)
     steps = instance_clock.steps(1.0 / params.plan_rate_hz)
     print(
         f"[deliberative_planner] planning at {params.plan_rate_hz} Hz "
-        f"over a {params.horizon_s}s horizon",
+        f"over a {params.horizon_s}s horizon for executor "
+        f"{executor.core_node}/{executor.instance_id}",
         flush=True,
     )
 
@@ -122,22 +117,25 @@ async def plan(
     # always carry different ids, which is what lets a reader tell a newly
     # adopted subgoal from a redelivery of the previous one.
     subgoal_id = 0
-    while not token.is_cancelled():
+    while await executor_access.wait_linked(node_runner, executor):
         await steps.next_step()
         picture = scene.latest_picture
         if picture is None:
             continue
-        subgoal_id += 1
         target = subgoal.MessageTarget(
             frame=picture.frame,
             timestamp=picture.timestamp,
             position=[0.0, 0.0, TARGET_AHEAD_M],
         )
-        await publisher.publish(
-            subgoal.build_message(
-                instance_clock.now(), subgoal_id, target, params.horizon_s
-            )
+        message = subgoal.build_message(
+            instance_clock.now(), subgoal_id + 1, target, params.horizon_s
         )
+        try:
+            await publisher.publish(executor, message)
+        except NoWriteAccess:
+            # The executor ended during the wait for this step.
+            continue
+        subgoal_id += 1
         print(
             f"[deliberative_planner] subgoal {subgoal_id} target={target.position} "
             f"in {target.frame} (frames={scene.frames_seen}, "
@@ -149,7 +147,6 @@ async def plan(
 
 async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Task]:
     scene = Scene()
-    token = node_runner.cancellation_token()
     # The instance's clock, which the planning cycle steps on and stamps with.
     instance_clock = await peppygen.clock.init(node_runner)
 
@@ -161,7 +158,7 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
     return [
         asyncio.create_task(watch_scene(node_runner, scene)),
         asyncio.create_task(watch_executor(node_runner, scene)),
-        asyncio.create_task(plan(params, node_runner, instance_clock, scene, token)),
+        asyncio.create_task(plan(params, node_runner, instance_clock, scene)),
     ]
 
 
