@@ -400,7 +400,7 @@ async fn it_plans_around_a_box_the_straight_path_meets() -> peppygen::Result<()>
     assert!(!met.clear, "the straight path keeps clear of the box");
     assert_eq!(
         met.reason,
-        "on the run from the start, gripper_link 0.0009 m from box, nearer than the plan's clearance, 0.0010 m"
+        "on the run from the start, gripper_link 0.0009 m from box, nearer than the plan's obstacle clearance, 0.0010 m"
     );
     let answer = plan(&harness, &joints_at(&ACROSS))
         .await

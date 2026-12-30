@@ -299,7 +299,7 @@ async fn a_box_between_start_and_goal_is_avoided_until_it_is_removed() -> peppyg
             && through.reason.starts_with("on the run from the start, ")
             && through
                 .reason
-                .contains("openarm_left_ee_base_link 0.0204 m from box, nearer than the plan's clearance, 0.0210 m"),
+                .contains("openarm_left_ee_base_link 0.0204 m from box, nearer than the plan's obstacle clearance, 0.0210 m"),
         "the straight path through the box, with no camera: {through:?}"
     );
     let around = plan(&harness, &plan_to(&over_the_table()))
