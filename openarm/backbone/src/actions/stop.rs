@@ -15,6 +15,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use arm_control_core::actions::COORDINATOR;
+use arm_control_core::coordinator::CoordinatorRequest;
 use control_core::asking::ask_loop;
 use control_core::serving;
 use control_core::sync::wait_for;
@@ -25,9 +27,6 @@ use peppylib::TopicPublisher;
 use peppylib::runtime::CancellationToken;
 use tokio::sync::{mpsc, oneshot};
 use tracing::error;
-
-use crate::actions::COORDINATOR;
-use crate::coordinator::CoordinatorRequest;
 
 /// Hand a stop to the coordinator, which ends the moves at the start of its
 /// next tick, and return the limbs it stopped, or why it could not, the

@@ -12,7 +12,7 @@ tempfile = "3"
 peppygen = { path = ".peppy/libs/peppygen" }
 peppylib = { path = ".peppy/libs/peppylib" }
 srs_model = { git = "https://github.com/Peppy-bot/public-peppy-libs", package = "srs_model" }
-self_collision_model = { git = "https://github.com/Peppy-bot/public-peppy-libs", package = "self_collision_model" }
+arm_control_core = { git = "https://github.com/Peppy-bot/public-peppy-libs", package = "arm_control_core" }
 robot_description = { git = "https://github.com/Peppy-bot/public-peppy-libs", package = "robot_description", features = ["meshes"] }
 control_core = { git = "https://github.com/Peppy-bot/public-peppy-libs", package = "control_core", features = ["nalgebra"] }
 frame_tree = { git = "https://github.com/Peppy-bot/public-peppy-libs", package = "frame_tree" }
@@ -40,6 +40,7 @@ opt-level = 3
 opt-level = 3
 
 [dev-dependencies]
+arm_control_core = { git = "https://github.com/Peppy-bot/public-peppy-libs", package = "arm_control_core", features = ["test_support"] }
 control_core = { git = "https://github.com/Peppy-bot/public-peppy-libs", package = "control_core", features = ["test_support"] }
 hegeltest = { version = "0.51", features = ["static-engine"] }
 peppygen = { path = ".peppy/libs/peppygen", features = ["testing"] }

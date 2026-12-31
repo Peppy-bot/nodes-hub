@@ -13,7 +13,7 @@
 use std::fmt::Display;
 use std::future::{Future, ready};
 use std::ops::ControlFlow;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use control_core::geometry::{Pose, Stamped};
@@ -36,47 +36,9 @@ use srs_model::JointVec;
 use tokio::sync::watch;
 use tracing::{error, warn};
 
-use crate::robot::{ARMS, LIMBS};
-use crate::upstream::Upstream;
-
-/// The latest commanded opening for one gripper, fed by the leader slot's
-/// `gripper_setpoints`: the raw wire opening fraction, clamped into
-/// `[0, 1]` by the coordinator as it applies it, plus the commanded effort
-/// cap (`None` when the wire carried no preference).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct GripperCommand {
-    pub opening: f64,
-    pub max_effort: Option<PositiveFinite>,
-}
-
-/// The latest measured joint state for one arm, fed by its follower's
-/// `joint_states`. The backbone anchors trajectories and
-/// governor queries on position; the velocities ride along for the upstream
-/// state relay only. `timestamp` is the time of the measurement, as its
-/// follower stamps it on the clock of transforms: the time of each pose the
-/// backbone reports from these joints. `received` is the earlier of capture
-/// and receipt on the monotonic clock, which starts its freshness window.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ArmState {
-    pub positions: JointVec,
-    pub velocities: JointVec,
-    pub timestamp: SystemTime,
-    pub received: Instant,
-}
-
-/// The latest measured state of one gripper: the opening clamped at ingestion
-/// into `[0, 1]` (0 = closed, 1 = fully open), so downstream consumers never
-/// see an out-of-range placement, plus the measured effort and the follower's
-/// effort ceiling, which ride along for the upstream state relay only.
-/// `timestamp` and `received` are those of [`ArmState`].
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct GripperState {
-    pub fraction: f64,
-    pub effort: f64,
-    pub max_effort: f64,
-    pub timestamp: SystemTime,
-    pub received: Instant,
-}
+use arm_control_core::robot::{ARMS, LIMBS};
+use arm_control_core::streams::{ArmState, GovernorConfig, GripperCommand, GripperState, Leaders};
+use arm_control_core::upstream::Upstream;
 
 struct Report<T> {
     timestamp: SystemTime,
@@ -406,67 +368,6 @@ async fn subscribe_both<L, R>(
     }
 }
 
-/// A leader command younger than this means a leader is streaming the limb:
-/// the limb is the leader's, and a goal on it is refused until the stream
-/// stops; a limb whose leader has stopped streaming holds its setpoint, its
-/// last command dropped. The window is the SO-101 backbone's leader deadman and the
-/// headset's release burst, both a quarter second: a refusal lasts as long as
-/// a follower would still follow the stream, and the burst after a grip is
-/// released reads as one unbroken stream. It covers the gaps of a stream at
-/// 4 Hz or faster.
-pub const LEADER_STREAMING_WINDOW: Duration = Duration::from_millis(250);
-
-/// A leader's stream of one limb, on the monotonic clock: live within
-/// [`LEADER_STREAMING_WINDOW`] of its newest command.
-const LEADER_STREAM: StreamWindow<Duration> = StreamWindow::new(LEADER_STREAMING_WINDOW);
-
-/// When a leader last streamed a well-formed command for one limb, and the turn
-/// the command came in. Written by the limb's listener, read by the goal
-/// handlers, which refuse a goal on a limb a leader is streaming, and by the
-/// coordinator, which follows a command only while its leader is streaming.
-#[derive(Clone, Default)]
-pub struct LeaderActivity {
-    last: Arc<Mutex<Option<(Instant, Turn)>>>,
-}
-
-/// The leaders of one kind of limb by arm: each arm's activity, noted as its
-/// leader's commands arrive and judged as goals come, on the monotonic
-/// reading of `clock`, the instance's clock.
-#[derive(Clone)]
-pub struct Leaders {
-    pub activity: PerArm<LeaderActivity, ARMS>,
-    pub clock: PeppyClock,
-}
-
-impl Leaders {
-    /// A command from the leader of `arm` arrived now, in `turn`.
-    fn note(&self, arm: ArmId, turn: Turn) {
-        self.activity[arm].note(self.clock.monotonic(), turn);
-    }
-}
-
-impl LeaderActivity {
-    /// A leader command arrived at `now`, in `turn`.
-    pub fn note(&self, now: Instant, turn: Turn) {
-        *self.last.lock().expect("stamp lock poisoned") = Some((now, turn));
-    }
-
-    /// Forget the last command: no leader streams the limb until the next one.
-    pub fn forget(&self) {
-        *self.last.lock().expect("stamp lock poisoned") = None;
-    }
-
-    /// Whether a leader command arrived within [`LEADER_STREAMING_WINDOW`]
-    /// of `now`, in a turn that has not ended: the end of a turn ends its
-    /// stream at once. A command noted after `now`, as one that arrived after
-    /// the step being judged, counts as one at `now`.
-    pub fn streaming(&self, now: Instant) -> bool {
-        let last = self.last.lock().expect("stamp lock poisoned");
-        let running = last.as_ref().filter(|(_, turn)| turn.is_active());
-        LEADER_STREAM.streams(running.map(|&(last, _)| last.min(now)), now)
-    }
-}
-
 /// What a listener receives next: a message tagged with its arm, `None` once a
 /// subscription closed, or the error of an arm's subscription.
 type Received<Raw> = Result<Option<(ArmId, Raw)>, Tagged<ArmId, peppygen::Error>>;
@@ -550,10 +451,14 @@ async fn follow_leaders<Raw, Command, Reason: Display, Parsing>(
                 return;
             };
             latest[arm].send_replace(Some(command));
-            leaders.note(arm, turn.clone());
+            leaders.activity[arm].note(leaders.clock.monotonic(), active(turn.clone()));
         },
     )
     .await;
+}
+
+fn active(turn: Turn) -> impl Fn() -> bool {
+    move || turn.is_active()
 }
 
 /// Receive both arms' upstream pose streams forever, keeping the latest
@@ -829,19 +734,6 @@ pub async fn run_gripper_state_listener(
     .await;
 }
 
-/// The backbone's runtime governor controls from the commander: the on/off toggle plus
-/// the live-tunable band and stream speed cap. Raw values; the governor and
-/// planners validate them as they apply (an invalid band or speed is ignored,
-/// keeping the last good one), so the toggle still takes effect regardless.
-#[derive(Clone, Copy)]
-pub struct GovernorConfig {
-    pub enabled: bool,
-    pub d_stop: f64,
-    pub d_safe: f64,
-    pub max_stream_ee_velocity_m_s: f64,
-    pub max_gripper_rate_frac_s: f64,
-}
-
 /// Receive the `governor_control` stream forever, mirroring the latest governor
 /// config into `config`. The producer re-publishes periodically, so the lossy QoS
 /// cannot strand the backbone in a stale state.
@@ -875,6 +767,7 @@ pub async fn run_governor_config_listener(
 mod tests {
     use super::*;
 
+    use arm_control_core::streams::{LEADER_STREAMING_WINDOW, LeaderActivity};
     use control_core::geometry::pose_arrays;
     use control_core::node_clock::NodeClock;
     use control_core::robot_tree::RobotTree;
@@ -950,7 +843,7 @@ mod tests {
         let activity = LeaderActivity::default();
         let now = Instant::now();
         assert!(!activity.streaming(now));
-        activity.note(now, active_turn());
+        activity.note(now, active(active_turn()));
         assert!(activity.streaming(now));
         assert!(activity.streaming(now + LEADER_STREAMING_WINDOW));
         assert!(!activity.streaming(now + LEADER_STREAMING_WINDOW + Duration::from_nanos(1)));
@@ -960,7 +853,7 @@ mod tests {
     fn a_command_noted_after_the_instant_judged_streams_at_it() {
         let activity = LeaderActivity::default();
         let now = Instant::now();
-        activity.note(now + Duration::from_millis(10), active_turn());
+        activity.note(now + Duration::from_millis(10), active(active_turn()));
         assert!(activity.streaming(now));
     }
 
@@ -969,7 +862,7 @@ mod tests {
         let turns = MockTurns::default();
         let activity = LeaderActivity::default();
         let now = Instant::now();
-        activity.note(now, turns.start("first").await);
+        activity.note(now, active(turns.start("first").await));
         assert!(activity.streaming(now));
         turns.end().await;
         assert!(!activity.streaming(now));
@@ -978,7 +871,7 @@ mod tests {
             !activity.streaming(now),
             "the next writer has sent no command yet"
         );
-        activity.note(now, next);
+        activity.note(now, active(next));
         assert!(activity.streaming(now));
     }
 
@@ -986,7 +879,7 @@ mod tests {
     fn silent_leaders() -> Leaders {
         Leaders {
             activity: PerArm::from_fn(|_| LeaderActivity::default()),
-            clock: PeppyClock::wall(),
+            clock: crate::clock::readings(PeppyClock::wall()),
         }
     }
 

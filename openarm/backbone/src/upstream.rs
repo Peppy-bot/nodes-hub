@@ -4,7 +4,7 @@
 //! An arm is led in joint space (`joint_link`) or Cartesian space
 //! (`pose_link`), never both: [`UpstreamMode`] is parsed once at bringup and
 //! decides which listener is spawned, so nothing downstream can observe a
-//! contested arm and [`Upstream`] needs no third variant. A writer on an arm
+//! contested arm and [`Upstream`](arm_control_core::upstream::Upstream) needs no third variant. A writer on an arm
 //! slot of the unfollowed kind is refused when it is linked
 //! ([`UpstreamMode::admit_arm_writers`]).
 
@@ -15,8 +15,6 @@ use peppygen::NodeRunner;
 use peppygen::write_access::{
     leader_left_arm, leader_left_arm_pose, leader_right_arm, leader_right_arm_pose,
 };
-use srs_model::JointVec;
-use srs_model::nalgebra::Isometry3;
 
 /// Which kind of leader slot of an arm this instance follows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,16 +105,6 @@ impl fmt::Display for UpstreamMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.label())
     }
-}
-
-/// One arm's latest upstream command. Both variants are parsed and finite at
-/// the wire boundary, so the planner never re-validates.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Upstream {
-    /// Joint positions to chase directly, in the arm's fixed joint order.
-    Joints(JointVec),
-    /// An end-effector pose in the robot frame to step toward.
-    Pose(Isometry3<f64>),
 }
 
 #[cfg(test)]

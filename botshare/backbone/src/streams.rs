@@ -16,13 +16,13 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::Instant;
 
-use control_core::drive_link;
-use control_core::geometry::{Stamped, Twist};
+use base_control_core::control::{BASE_NAME, WheelState};
+use base_control_core::goal::Velocity;
+use base_control_core::streams::setpoint_event;
 use control_core::move_slot::MoveSlot;
 use control_core::receiving::receive;
 use control_core::robot_tree::Placer;
 use control_core::throttle::{LOG_WINDOW, Throttle};
-use control_core::twist::PlanarTwist;
 use peppygen::consumed_topics::base::joint_states;
 use peppygen::consumed_topics::drive_link::drive_setpoints;
 use peppygen::{NodeRunner, ProducerRef, Turn, write_access};
@@ -30,9 +30,7 @@ use tokio::sync::mpsc;
 use tracing::{error, warn};
 
 use crate::clock;
-use crate::control::{BASE_NAME, Event, WheelState};
-use crate::goal::velocity_off_the_floor;
-use crate::status::BaseStatus;
+use crate::port::{BaseStatus, Event, Publishers, Writer};
 
 /// Receive the wheels' measured angles until the node cancels. The wheels report
 /// to every reader, so a measurement counts only while this base has the write
@@ -65,26 +63,23 @@ pub async fn run_wheel_listener(
             if link.linked_turn().is_none() {
                 return ControlFlow::Continue(());
             }
-            let finite = message.positions.iter().all(|angle| angle.is_finite());
-            let Some(timestamp_ns) = clock::ns_from_wire(message.timestamp).filter(|_| finite)
-            else {
+            let steps_back = clock.steps_back();
+            let received_ns = clock::now_ns();
+            if clock.steps_back() != steps_back {
+                return ControlFlow::Continue(());
+            }
+            let Some(state) = WheelState::parse(
+                message.positions,
+                message.timestamp,
+                received_ns,
+                steps_back,
+            ) else {
                 warn_dropped(
                     &mut drop_log,
                     Instant::now(),
                     "wheel joint_states: dropping a measurement that is not finite",
                 );
                 return ControlFlow::Continue(());
-            };
-            let steps_back = clock.steps_back();
-            let received_ns = clock::now_ns();
-            if clock.steps_back() != steps_back {
-                return ControlFlow::Continue(());
-            }
-            let state = WheelState {
-                positions: message.positions,
-                timestamp_ns,
-                received_ns,
-                steps_back,
             };
             match events.send(Event::Wheels(state)).await {
                 Ok(()) => ControlFlow::Continue(()),
@@ -115,7 +110,16 @@ pub async fn run_setpoint_listener(
         runner.cancellation_token().cancelled(),
         async move || subscription.next().await,
         async move |(turn, message): (Turn, drive_setpoints::Message)| {
-            let event = match setpoint_event(&placer, &status, &slot, turn, message).await {
+            let event = match setpoint_event::<Publishers>(
+                &placer,
+                &status,
+                &slot,
+                Writer(turn),
+                message.motion_epoch,
+                velocity(message),
+            )
+            .await
+            {
                 Ok(Some(event)) => event,
                 Ok(None) => return ControlFlow::Continue(()),
                 Err(reason) => {
@@ -136,30 +140,13 @@ pub async fn run_setpoint_listener(
     .await;
 }
 
-/// What the control loop gets for `message`, a setpoint that arrived in `turn`
-/// now: `None` while the clock reads no time or on another motion epoch than
-/// the base's, and the reason to drop it when it gives no velocity.
-pub async fn setpoint_event(
-    placer: &Placer,
-    status: &BaseStatus,
-    slot: &MoveSlot,
-    turn: Turn,
-    message: drive_setpoints::Message,
-) -> Result<Option<Event>, String> {
-    let Some(received_ns) = clock::now_ns() else {
-        return Ok(None);
-    };
-    let Some(permit) = status.setpoint_permit(slot, message.motion_epoch) else {
-        return Ok(None);
-    };
-    let (velocity, stamp_ns) = placed_setpoint(placer, message, received_ns).await?;
-    Ok(Some(Event::Setpoint {
-        velocity,
-        stamp_ns,
-        received_ns,
-        permit,
-        turn,
-    }))
+pub fn velocity(message: drive_setpoints::Message) -> Velocity {
+    Velocity {
+        frame: message.frame,
+        timestamp: message.timestamp,
+        linear_velocity: message.linear_velocity,
+        angular_velocity: message.angular_velocity,
+    }
 }
 
 /// Log `dropped`, why a stream dropped a message at `now`, at most once per
@@ -168,50 +155,6 @@ fn warn_dropped(drop_log: &mut Throttle, now: Instant, dropped: impl Display) {
     if drop_log.admit_at(now) {
         warn!("{dropped}");
     }
-}
-
-/// A zero brings the base to rest even when its writer has lost feedback.
-fn command_stamp(
-    message: &drive_setpoints::Message,
-    received_ns: i64,
-) -> Result<i64, &'static str> {
-    if message.linear_velocity == [0.0; 3] && message.angular_velocity == [0.0; 3] {
-        return Ok(received_ns);
-    }
-    let stamp_ns = message
-        .timestamp
-        .and_then(clock::ns_from_wire)
-        .ok_or("send a timestamp on the base's clock with a nonzero velocity")?;
-    if stamp_ns > received_ns || !drive_link::LEADER_STREAM.streams(Some(stamp_ns), received_ns) {
-        return Err("send a timestamp from the last 0.5 s on the base's clock");
-    }
-    Ok(stamp_ns)
-}
-
-/// The velocity in the robot frame and the start of the limiter's timeout.
-async fn placed_setpoint(
-    placer: &Placer,
-    message: drive_setpoints::Message,
-    received_ns: i64,
-) -> Result<(PlanarTwist, i64), String> {
-    let stamp_ns = command_stamp(&message, received_ns)?;
-    let stamped = Twist::parse(message.linear_velocity, message.angular_velocity)
-        .and_then(|twist| {
-            Stamped::parse(
-                placer.frame_of(message.frame.as_deref()),
-                message.timestamp,
-                twist,
-            )
-        })
-        .map_err(|e| e.to_string())?;
-    let placed = placer
-        .place_velocity(&stamped)
-        .await
-        .map_err(|e| format!("the robot's tree cannot place it: {e}"))?;
-    let velocity = placed
-        .planar()
-        .map_err(|refusal| velocity_off_the_floor(&refusal))?;
-    Ok((velocity, stamp_ns))
 }
 
 #[cfg(test)]
@@ -223,35 +166,6 @@ mod tests {
 
     use tracing_subscriber::Layer;
     use tracing_subscriber::layer::{Context, SubscriberExt};
-
-    #[test]
-    fn motion_needs_a_current_stamp_and_zero_can_always_stop_it() {
-        use control_core::node_clock::wire_from_ns;
-        let now = 2 * drive_link::WINDOW_NS;
-        let oldest = now - drive_link::WINDOW_NS;
-        let mut message = drive_setpoints::Message {
-            frame: None,
-            timestamp: None,
-            linear_velocity: [0.0; 3],
-            angular_velocity: [0.0; 3],
-            motion_epoch: 1,
-        };
-        for stamp in [None, Some(oldest - 1), Some(now + 1)] {
-            message.timestamp = stamp.map(wire_from_ns);
-            assert_eq!(command_stamp(&message, now), Ok(now));
-            message.angular_velocity[2] = 0.5;
-            assert!(command_stamp(&message, now).is_err());
-            message.angular_velocity[2] = 0.0;
-            message.linear_velocity[0] = -0.2;
-            assert!(command_stamp(&message, now).is_err());
-            message.linear_velocity[0] = 0.0;
-        }
-        message.linear_velocity[0] = 0.2;
-        for stamp in [oldest, now] {
-            message.timestamp = Some(wire_from_ns(stamp));
-            assert_eq!(command_stamp(&message, now), Ok(stamp));
-        }
-    }
 
     /// Counts the events logged under it.
     struct Counted(Arc<AtomicUsize>);

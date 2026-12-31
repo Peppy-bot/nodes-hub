@@ -6,7 +6,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use base_control_core::config::{BaseConfig, MotionLimits};
+use base_control_core::control::BASE_NAME;
+use base_control_core::transforms::ROBOT_FRAME;
 use control_core::asking::ask_loop;
+use control_core::footprint::Footprint;
 use control_core::serving;
 use control_core::sync::wait_for;
 use peppygen::NodeRunner;
@@ -18,14 +22,12 @@ use peppylib::runtime::CancellationToken;
 use tokio::sync::{mpsc, oneshot};
 use tracing::error;
 
-use crate::config::{BaseConfig, MotionLimits};
-use crate::control::{BASE_NAME, Event};
-use crate::transforms::ROBOT_FRAME;
+use crate::port::Event;
 
 /// What describe_base answers: the base's name, its measured odometry, its
 /// limits ([`BaseConfig::motion_limits`]), and its outline in the robot
 /// frame, which holds at every time.
-fn base_description(config: &BaseConfig) -> describe_base::Response {
+fn base_description(config: &BaseConfig, footprint: &Footprint) -> describe_base::Response {
     let MotionLimits { linear, angular } = config.motion_limits();
     describe_base::Response::new(
         BASE_NAME.to_string(),
@@ -49,8 +51,7 @@ fn base_description(config: &BaseConfig) -> describe_base::Response {
         describe_base::ResponseFootprint {
             frame: ROBOT_FRAME.to_owned(),
             timestamp: None,
-            points: config
-                .footprint
+            points: footprint
                 .points()
                 .iter()
                 .map(|&[x, y]| describe_base::ResponseFootprintPointsItem {
@@ -62,10 +63,16 @@ fn base_description(config: &BaseConfig) -> describe_base::Response {
 }
 
 /// Serve describe_base until the node cancels.
-pub async fn serve_describe_base(runner: Arc<NodeRunner>, config: Arc<BaseConfig>) {
+pub async fn serve_describe_base(
+    runner: Arc<NodeRunner>,
+    config: Arc<BaseConfig>,
+    footprint: Footprint,
+) {
     let token = runner.cancellation_token().clone();
     serving::serve("describe_base", token.cancelled(), || {
-        describe_base::handle_requests(&runner, |_request| Ok(base_description(&config)))
+        describe_base::handle_requests(&runner, |_request| {
+            Ok(base_description(&config, &footprint))
+        })
     })
     .await;
 }

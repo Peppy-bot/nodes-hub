@@ -10,11 +10,12 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use base_control_core::config::{BaseConfig, BaseParameters};
 use control_core::asking;
+use control_core::footprint::Footprint;
 use peppygen::NodeRunner;
 use peppygen::consumed_services::robot_identity::{get_description, get_identity};
 
-use crate::config::{BaseConfig, BaseParameters};
 use crate::node::NodeError;
 
 /// How long the initializer may take to answer each question: the description carries
@@ -37,7 +38,7 @@ pub async fn identify(
     runner: &Arc<NodeRunner>,
     parameters: &BaseParameters,
     started: SystemTime,
-) -> Option<Result<BaseConfig, NodeError>> {
+) -> Option<Result<(BaseConfig, Footprint), NodeError>> {
     let asker = runner.clone();
     let answer = asking::ask(
         "robot_identity",
@@ -71,25 +72,26 @@ fn driven_by(
     answer: Answer,
     parameters: &BaseParameters,
     started: SystemTime,
-) -> Result<BaseConfig, NodeError> {
+) -> Result<(BaseConfig, Footprint), NodeError> {
     let config = parameters.configure(&answer.model, started)?;
+    let footprint = config.standalone_footprint()?;
     config.model.hold_digest(&answer.digest)?;
-    Ok(config)
+    Ok((config, footprint))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    use crate::test_rig::params;
+    use crate::parameters::params;
 
     fn parameters() -> BaseParameters {
-        BaseParameters::parse(&params()).expect("the rig's parameters")
+        crate::config::parse(&params()).expect("the rig's parameters")
     }
 
     /// The base of the bundled model `answer` names, for a node started at
     /// the epoch.
-    fn base_of(answer: Answer) -> Result<BaseConfig, NodeError> {
+    fn base_of(answer: Answer) -> Result<(BaseConfig, Footprint), NodeError> {
         driven_by(answer, &parameters(), SystemTime::UNIX_EPOCH)
     }
 
@@ -106,7 +108,7 @@ mod tests {
 
     #[test]
     fn the_botshare_base_the_initializer_names_drives_the_node() {
-        let config = base_of(answer_of("botshare_base")).expect("the base");
+        let (config, _) = base_of(answer_of("botshare_base")).expect("the base");
         assert_eq!(config.model.id(), "botshare_base");
     }
 

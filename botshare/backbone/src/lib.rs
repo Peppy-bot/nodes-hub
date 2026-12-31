@@ -26,24 +26,19 @@
 mod actions;
 mod clock;
 mod config;
-mod control;
 mod failure;
 mod fleet;
 mod follow;
-mod follower;
-mod goal;
 mod identity;
-mod model;
-mod move_control;
 mod node;
-mod reports;
-mod rest;
+#[cfg(test)]
+#[path = "../tests/helpers/parameters.rs"]
+mod parameters;
+mod port;
 mod services;
 mod startup;
-mod status;
 mod streams;
 #[cfg(test)]
-mod test_rig;
-mod transforms;
+mod turns;
 
 pub use node::setup;

@@ -9,64 +9,69 @@
 
 use std::sync::Arc;
 
+use base_control_core::config::BaseConfig;
+use base_control_core::control::AcceptedGoal;
+use base_control_core::failure::TargetFailure;
+use base_control_core::goal::{
+    self, DriveGoal, DriveRequest, MoveGoal, MoveRequest, Target, Velocity,
+};
+use base_control_core::status::Admitted;
 use control_core::move_slot::MoveSlot;
-use control_core::robot_tree::{Placer, Unplaced};
-use control_core::sync::{lock_ignoring_poison, wait_for};
+use control_core::robot_tree::Placer;
+use control_core::sync::wait_for;
 use peppygen::exposed_actions::base_motion::{drive_base, move_base};
 use peppygen::{NodeRunner, Result};
 use tokio::sync::mpsc;
 use tracing::error;
 
 use crate::clock;
-use crate::config::BaseConfig;
-use crate::control::{AcceptedGoal, Event};
-use crate::failure::{Failure, FailureKind, TargetFailure};
-use crate::goal::{
-    DriveRequest, MoveRequest, drive_fields, drive_request, move_fields, move_request,
-};
-use crate::status::{Admitted, BaseStatus};
-use crate::transforms::odometry_frame;
+use crate::failure::Member;
+use crate::port::{BaseStatus, Drive, Event, Move};
 
-fn rejected(reason: String) -> TargetFailure {
-    Failure::new(FailureKind::Rejected, reason).into()
-}
-
-/// A drive_base goal off the wire: its fields, its velocity placed in the
-/// robot frame by `placer`, then held to the base's limits.
 fn drive(
     data: &drive_base::GoalRequestData,
     config: &BaseConfig,
     placer: &Placer,
 ) -> std::result::Result<DriveRequest, TargetFailure> {
-    let fields = drive_fields(data, placer).map_err(rejected)?;
-    let placed = placer
-        .place_velocity_now(&fields.velocity)
-        .map_err(|e| Unplaced::of("the velocity", &e))?;
-    drive_request(fields, placed, &config.axes).map_err(rejected)
+    let velocity = &data.velocity;
+    goal::drive(
+        &DriveGoal {
+            velocity: Velocity {
+                frame: velocity.frame.clone(),
+                timestamp: velocity.timestamp,
+                linear_velocity: velocity.linear_velocity,
+                angular_velocity: velocity.angular_velocity,
+            },
+            hold_duration_s: data.hold_duration_s,
+            settle_timeout_s: data.settle_timeout_s,
+        },
+        config,
+        placer,
+    )
 }
 
-/// A move_base goal off the wire: its fields, its target placed by `placer` in
-/// odom and in the robot frame, then held to the floor plane and planned.
 fn movement(
     data: &move_base::GoalRequestData,
     config: &BaseConfig,
     placer: &Placer,
 ) -> std::result::Result<MoveRequest, TargetFailure> {
-    let fields = move_fields(data, placer, &config.move_axes).map_err(rejected)?;
-    let unplaced = |e| Unplaced::of("the target", &e);
-    let in_odometry = placer
-        .place_in_now(&fields.target, &odometry_frame())
-        .map_err(unplaced)?
-        .value;
-    let from_robot = placer.place_now(&fields.target).map_err(unplaced)?.value;
-    move_request(
-        fields,
-        in_odometry,
-        from_robot,
-        &config.move_axes,
-        config.rotate_to_heading_min_angle_rad,
+    let target = &data.target;
+    goal::movement(
+        &MoveGoal {
+            target: Target {
+                frame: target.frame.clone(),
+                timestamp: target.timestamp,
+                position: target.position,
+                orientation: target.orientation,
+            },
+            duration_s: data.duration_s,
+            settle_timeout_s: data.settle_timeout_s,
+            settle_position_tolerance_m: data.settle_position_tolerance_m,
+            settle_orientation_tolerance_rad: data.settle_orientation_tolerance_rad,
+        },
+        config,
+        placer,
     )
-    .map_err(rejected)
 }
 
 /// The goal's request parsed and placed by `place`, then the base's move slot
@@ -113,38 +118,18 @@ macro_rules! goal_runner {
             ) -> std::result::Result<_, TargetFailure> = $parse;
             let mut handle = $action::ActionHandle::expose(&runner).await?;
             loop {
-                // The admitted request and claim pass out of the decider,
-                // which the generated handle calls once per goal.
-                let admitted = std::sync::Mutex::new(None);
-                let accepted = handle
-                    .handle_goal_next_request(|request| {
-                        Ok(
-                            match admit(
-                                || parse(&request.data, &config, &placer),
-                                &runner,
-                                &status,
-                                &slot,
-                            ) {
-                                Ok(goal) => {
-                                    *lock_ignoring_poison(&admitted) = Some(goal);
-                                    $action::GoalDecision::accept()
-                                }
-                                Err(refusal) => {
-                                    let (kind, message) =
-                                        refusal.for_member($action::FailureKind::parse);
-                                    $action::GoalDecision::refuse(kind, message)
-                                }
-                            },
-                        )
-                    })
-                    .await?;
-                let Some(ctx) = accepted else { return Ok(()) };
-                let (request, claim) = lock_ignoring_poison(&admitted)
-                    .take()
-                    .expect("the decider keeps the goal it accepts");
+                let ((request, claim), ctx) = control_core::next_goal!(handle, $action, |data| {
+                    admit(|| parse(data, &config, &placer), &runner, &status, &slot).map_err(
+                        |refusal| {
+                            let (Member(kind), message) = refusal
+                                .for_member(|name| $action::FailureKind::parse(name).map(Member));
+                            (kind, message)
+                        },
+                    )
+                });
                 let goal = AcceptedGoal::$variant {
                     request,
-                    ctx: Box::new(ctx),
+                    ctx: Box::new($variant(ctx)),
                     claim,
                 };
                 if events.send(Event::Goal(goal)).await.is_err() {
@@ -166,14 +151,13 @@ mod tests {
     use std::f64::consts::FRAC_PI_2;
     use std::time::{Duration, SystemTime};
 
+    use base_control_core::transforms::robot_frame;
     use control_core::node_clock::NodeClock;
     use control_core::robot_tree::RobotTree;
     use frame_tree::arithmetic::quaternion_of_yaw;
     use frame_tree::{Publisher, StaticMessage, TransformRecord};
 
-    use crate::config::BaseParameters;
-    use crate::test_rig::params;
-    use crate::transforms::robot_frame;
+    use crate::parameters::params;
 
     // A drive_base velocity in a frame turned a quarter turn about +z from the
     // robot frame is placed in the robot frame before the base's limits judge
@@ -199,7 +183,7 @@ mod tests {
         tree.take_static(&initializer, &turned)
             .expect("the turned frame");
         let placer = Placer::new(Arc::new(tree), robot_frame(), Duration::ZERO);
-        let config = BaseParameters::parse(&params())
+        let config = crate::config::parse(&params())
             .expect("the rig's parameters")
             .configure("botshare_base", SystemTime::UNIX_EPOCH)
             .expect("the bundled base");
@@ -214,7 +198,7 @@ mod tests {
             settle_timeout_s: 1.0,
         };
         let request = drive(&data, &config, &placer).expect("a drive in the turned frame");
-        let velocity = request.velocity;
+        let velocity = request.velocity();
         assert!(
             (velocity.linear_x() - 0.1).abs() < 1e-12
                 && velocity.linear_y() == 0.0
