@@ -53,11 +53,33 @@ struct State {
     geometry: Geometry,
     outline: Outline,
     lift: LiftControl,
-    result: Option<oneshot::Sender<End>>,
+    goal: Option<LiftGoal>,
     epoch: u64,
     resets: u64,
     pending_arms: usize,
-    lift_id: u64,
+}
+
+struct LiftGoal {
+    id: u64,
+    reply: oneshot::Sender<End>,
+    halts: watch::Receiver<String>,
+}
+
+impl LiftGoal {
+    // The lift loop can wake for a hold that cleared before this admission.
+    fn interruption(&self) -> Option<String> {
+        self.halts
+            .has_changed()
+            .ok()?
+            .then(|| self.halts.borrow().clone())
+    }
+}
+
+pub struct LiftStep {
+    pub ns: i64,
+    pub step: Step,
+    pub reply: Option<oneshot::Sender<End>>,
+    pub report: Option<LiftState>,
 }
 
 #[derive(Clone, Copy)]
@@ -243,8 +265,7 @@ impl Motion {
                 epoch: 0,
                 resets,
                 pending_arms: 0,
-                lift_id: 0,
-                result: None,
+                goal: None,
             })),
         }
     }
@@ -385,12 +406,19 @@ impl Motion {
         }
     }
 
-    pub fn height(&self) -> Option<f64> {
+    pub fn arm_mount_height(&self) -> Option<f64> {
         let s = lock_ignoring_poison(&self.state);
+        let ns = clock::now_ns()?;
         if s.resets != self.clock.steps_back() {
             return None;
         }
-        Some(s.lift.measured(clock::now_ns()?)?.position)
+        // Idle arms still follow the carriage for telemetry and collision checks.
+        if (s.planned() || s.streaming(self.clock.monotonic()))
+            && (!s.lift.at_rest(ns) || self.fleet.base.check_held(ns).is_err())
+        {
+            return None;
+        }
+        Some(s.lift.measured(ns)?.position)
     }
 
     pub fn observe(&self, state: LiftState, ns: i64) -> bool {
@@ -402,8 +430,8 @@ impl Motion {
         let mut s = lock_ignoring_poison(&self.state);
         s.epoch = s.epoch.wrapping_add(1);
         s.lift.reset();
-        if let Some(reply) = s.result.take() {
-            let _ = reply.send(End::Failed(Failure::new(
+        if let Some(goal) = s.goal.take() {
+            let _ = goal.reply.send(End::Failed(Failure::new(
                 FailureKind::ResourceUnavailable,
                 "the lift lost write access. Reconnect the lift and wait for lift_states before retrying",
             )));
@@ -413,7 +441,7 @@ impl Motion {
 
     pub fn owns_lift(&self, id: u64) -> bool {
         let s = lock_ignoring_poison(&self.state);
-        s.lift.active() && s.lift_id == id
+        s.goal.as_ref().is_some_and(|goal| goal.id == id)
     }
 
     pub fn start_lift(
@@ -439,6 +467,7 @@ impl Motion {
                 "wait for the arm or gripper move to finish",
             ));
         }
+        let halts = self.fleet.interruptions.subscribe();
         self.fleet
             .base
             .hold_for_part(&self.base_slot, ns)
@@ -449,17 +478,25 @@ impl Motion {
         }
         s.epoch = s.epoch.wrapping_add(1);
         let (tx, rx) = oneshot::channel();
-        s.lift_id = id;
-        s.result = Some(tx);
+        s.goal = Some(LiftGoal {
+            id,
+            reply: tx,
+            halts,
+        });
         Ok(rx)
     }
 
-    pub fn step(
-        &self,
-        ns: i64,
-        signal: Signal,
-    ) -> (Step, Option<oneshot::Sender<End>>, Option<LiftState>) {
+    pub async fn wait_for_reset(&self, ticks: &mut PeppyClock) {
+        let resets = lock_ignoring_poison(&self.state).resets;
+        while ticks.steps_back() == resets {
+            ticks.next_tick().await;
+        }
+    }
+
+    pub fn step(&self, signal: Signal) -> Option<LiftStep> {
         let mut s = lock_ignoring_poison(&self.state);
+        // Admission takes the same lock before reading the start time.
+        let ns = clock::now_ns()?;
         let now = self.clock.monotonic();
         let resets = self.clock.steps_back();
         let mut report = None;
@@ -473,7 +510,12 @@ impl Motion {
         } else {
             report = s.lift.advance(ns);
             let signal = if s.lift.active() && matches!(signal, Signal::Run) {
-                if let Some(reason) = self.fleet.base.gate().state().hold_reason() {
+                if let Some(reason) = s
+                    .goal
+                    .as_ref()
+                    .and_then(LiftGoal::interruption)
+                    .or_else(|| self.fleet.base.gate().state().hold_reason())
+                {
                     Signal::Cancel(reason)
                 } else if let Err(f) = self.fleet.base.check_held(ns) {
                     Signal::Fail(lift_refusal(f))
@@ -488,11 +530,38 @@ impl Motion {
             s.lift.tick(ns, signal)
         };
         let reply = if step.end.is_some() {
-            s.result.take()
+            s.goal.take().map(|goal| goal.reply)
         } else {
             None
         };
         self.update_drive_hold(&mut s);
-        (step, reply, report)
+        Some(LiftStep {
+            ns,
+            step,
+            reply,
+            report,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_queued_halt_only_interrupts_lift_goals_that_predate_it() {
+        let (halts, _) = watch::channel(String::new());
+        let goal = |id| LiftGoal {
+            id,
+            reply: oneshot::channel().0,
+            halts: halts.subscribe(),
+        };
+        let first = goal(1);
+        halts.send_replace("operator".to_owned());
+        let second = goal(2);
+        assert_eq!(first.interruption().as_deref(), Some("operator"));
+        assert_eq!(second.interruption(), None);
+        halts.send_replace("operator".to_owned());
+        assert_eq!(second.interruption().as_deref(), Some("operator"));
     }
 }

@@ -18,7 +18,11 @@ use robot_description::RobotDescription;
 use tokio::sync::{mpsc, oneshot};
 use tracing::error;
 
-use crate::{base::port::payload, clock, motion::Motion};
+use crate::{
+    base::port::payload,
+    clock,
+    motion::{LiftStep, Motion},
+};
 
 pub const SLOT: &str = "lift";
 
@@ -175,6 +179,7 @@ pub async fn run(
         Ok(())
     };
     let mut stops = motion.fleet.interruptions.subscribe();
+    let mut ticks = motion.clock.clone();
     let mut steps = motion
         .clock
         .steps(period)
@@ -195,7 +200,7 @@ pub async fn run(
             true = link.wait_linked(), if turn.is_none() => continue,
             Ok(()) = stops.changed() => {
                 motion.flush();
-                Signal::Cancel(stops.borrow_and_update().clone())
+                Signal::Run
             }
             request = requests.recv() => match request {
                 Some(Request::Stop { reason, reply }) => {
@@ -206,6 +211,7 @@ pub async fn run(
                 Some(Request::Cancel { .. }) => continue,
                 None => return Ok(()),
             },
+            () = motion.wait_for_reset(&mut ticks) => Signal::Run,
             _ = steps.next_step() => Signal::Run,
             next = states.next() => {
                 let Some((_, report)) = next? else { return Ok(()) };
@@ -220,13 +226,18 @@ pub async fn run(
                 continue;
             }
         };
-        let Some(ns) = clock::now_ns() else {
+        let Some(LiftStep {
+            ns,
+            step,
+            reply,
+            report,
+        }) = motion.step(signal)
+        else {
             if let Some(reply) = stop {
                 let _ = reply.send(vec![]);
             }
             continue;
         };
-        let (step, reply, report) = motion.step(ns, signal);
         if let Some(report) = report {
             publish(report).await?;
         }

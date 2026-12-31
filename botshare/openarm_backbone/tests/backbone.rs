@@ -68,6 +68,17 @@ impl Rig {
         Ok(())
     }
 
+    async fn start_arm_move(&mut self) -> peppygen::Result<move_arm_joints::GoalHandle> {
+        let request = arm("left_arm", self.left);
+        let goal =
+            move_arm_joints::send_goal(&self.harness, &request, DEFAULT_FEEDBACK_BOUND, BUDGET)
+                .await?;
+        assert!(goal.accepted, "{:?}", goal.refusal);
+        self.advance(5).await?;
+        assert!(command_at!(self.left_arm.joint_setpoints, self.now()).positions[6] > self.left[6]);
+        Ok(goal)
+    }
+
     async fn drive(&self) -> peppygen::Result<drive_base::GoalHandle> {
         let goal = drive_base::GoalRequestData {
             velocity: peppygen::exposed_actions::base_motion::drive_base::GoalVelocity {
@@ -681,23 +692,48 @@ async fn lifting_and_stopping_preserve_a_grippers_closing_command_and_effort()
     rig.harness.shutdown().await
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn arm_motion_fails_when_only_the_lift_falls_silent() -> peppygen::Result<()> {
-    let mut rig = Rig::start(0.1).await?;
-    let request = arm("left_arm", rig.left);
-    let goal =
-        move_arm_joints::send_goal(&rig.harness, &request, DEFAULT_FEEDBACK_BOUND, BUDGET).await?;
-    assert!(goal.accepted, "{:?}", goal.refusal);
-    rig.advance(5).await?;
-    assert!(command_at!(rig.left_arm.joint_setpoints, rig.now()).positions[6] > rig.left[6]);
-    // Only the lift falls silent, past its 0.5 s reporting window.
-    for _ in 0..55 {
-        rig.step_without_lift().await?;
-    }
+async fn assert_mount_failure(goal: move_arm_joints::GoalHandle) -> peppygen::Result<()> {
     let result = goal.get_result(BUDGET).await?.outcome;
     assert!(
         matches!(&result, move_arm_joints::ResultOutcome::Failed(failure) if failure.kind == move_arm_joints::FailureKind::ResourceUnavailable),
         "{result:?}"
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn arm_motion_fails_when_only_the_lift_falls_silent() -> peppygen::Result<()> {
+    let mut rig = Rig::start(0.1).await?;
+    let goal = rig.start_arm_move().await?;
+    // Only the lift falls silent, past its 0.5 s reporting window.
+    for _ in 0..55 {
+        rig.step_without_lift().await?;
+    }
+    assert_mount_failure(goal).await?;
+    rig.harness.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn arm_motion_fails_when_the_lift_starts_moving() -> peppygen::Result<()> {
+    let mut rig = Rig::start(0.1).await?;
+    let goal = rig.start_arm_move().await?;
+    for _ in 0..5 {
+        rig.report_lift(0.015).await?;
+        rig.step_without_lift().await?;
+    }
+    assert_mount_failure(goal).await?;
+    rig.harness.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn arm_motion_fails_when_the_wheels_start_turning() -> peppygen::Result<()> {
+    let mut rig = Rig::start(0.1).await?;
+    let goal = rig.start_arm_move().await?;
+    for _ in 0..10 {
+        rig.wheel_angle += 0.01;
+        rig.step().await?;
+    }
+    assert_eq!(rig.step().await?.mode, "moving");
+    assert_mount_failure(goal).await?;
     rig.harness.shutdown().await
 }

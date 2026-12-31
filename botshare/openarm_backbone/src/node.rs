@@ -649,7 +649,7 @@ fn run(
                     channels,
                     request_rx,
                     config_rx,
-                    Some(Box::new(move || mount.height())),
+                    Some(Box::new(move || mount.arm_mount_height())),
                     hold_changes,
                     coordinator::RunConfig {
                         cycle_period,

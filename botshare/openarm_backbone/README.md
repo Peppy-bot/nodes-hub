@@ -20,7 +20,9 @@ endpoint, stops or loses write access.
 | Lift | Stop driving, wait for the wheels to rest and settle both arms at Peppy home. Keep the grippers inside the footprint. They keep their grip. |
 | Arms and grippers | Wait for the wheels and lift to rest. Both sides can work together. |
 
-The same checks apply to planned moves and manual control. A drive
+The same checks apply to planned moves and manual control. The backbone
+rechecks each moving group's conditions while it runs. If the wheels or
+lift start moving during an arm move, the arm move ends. A drive
 writer streams for 0.5 s after its last valid command and a limb writer
 for 0.25 s, up to the end of its turn. Stop the conflicting stream and
 wait for its window to pass before retrying a refused goal. A dropped

@@ -35,7 +35,6 @@ pub fn start(
     );
 
     {
-        let guard = motion.clone();
         let mut ticks = clock.clone();
         let count = clock.clone();
         let period = std::time::Duration::from_nanos(config.step_ns.unsigned_abs());
@@ -52,7 +51,6 @@ pub fn start(
                 },
                 async move || {
                     steps.next_step().await;
-                    guard.refresh_drive();
                 },
                 move || count.steps_back(),
                 token.cancelled(),

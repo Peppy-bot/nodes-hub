@@ -93,6 +93,7 @@ pub struct Rig {
     pub harness: Harness,
     pub fleet: ScriptedFleet,
     pub base: base::Mock,
+    pub wheel_angle: f64,
     pub lift: lift::Mock,
     pub commanded: f64,
     pub left_arm: left_arm::Mock,
@@ -137,6 +138,7 @@ impl Rig {
             harness,
             fleet,
             base: deps.base,
+            wheel_angle: 0.,
             lift: deps.lift,
             commanded: position,
             left_arm: deps.left_arm.expect("linked left arm"),
@@ -262,7 +264,7 @@ impl Rig {
             .joint_states
             .publish(&base::joint_states::Message {
                 timestamp,
-                positions: [0.; 2],
+                positions: [self.wheel_angle; 2],
                 velocities: Vec::new(),
                 efforts: Vec::new(),
             })
@@ -292,8 +294,6 @@ impl Rig {
 
     pub async fn reset(&mut self) -> peppygen::Result<()> {
         self.now_ns = STEP_NS;
-        self.harness.clock.tick(self.now_ns).await?;
-        self.now_ns += STEP_NS;
         self.harness.clock.tick(self.now_ns).await
     }
 

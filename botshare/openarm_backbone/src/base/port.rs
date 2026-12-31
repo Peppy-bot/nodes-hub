@@ -228,6 +228,10 @@ impl BasePort for Publishers {
     type Drive = Drive;
     type Move = Move;
 
+    fn refresh_interlock(&self) {
+        self.motion.refresh_drive();
+    }
+
     fn now_ns() -> Option<i64> {
         crate::clock::now_ns()
     }
