@@ -193,6 +193,7 @@ pub async fn run(
             turn = current;
         }
         let mut stop = None;
+        let mut fleet_hold = None;
         let signal = tokio::select! {
             biased;
             () = runner.cancellation_token().cancelled() => return Ok(()),
@@ -200,6 +201,7 @@ pub async fn run(
             true = link.wait_linked(), if turn.is_none() => continue,
             Ok(()) = stops.changed() => {
                 motion.flush();
+                fleet_hold = Some(stops.borrow_and_update().clone());
                 Signal::Run
             }
             request = requests.recv() => match request {
@@ -231,7 +233,7 @@ pub async fn run(
             step,
             reply,
             report,
-        }) = motion.step(signal)
+        }) = motion.step(signal, fleet_hold)
         else {
             if let Some(reply) = stop {
                 let _ = reply.send(vec![]);

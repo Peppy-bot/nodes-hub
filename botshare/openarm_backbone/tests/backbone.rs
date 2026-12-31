@@ -765,3 +765,26 @@ async fn arm_motion_fails_when_the_wheels_start_turning() -> peppygen::Result<()
     assert_mount_failure(goal, move_arm_joints::FailureKind::AttemptFailed, "base").await?;
     rig.harness.shutdown().await
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fleet_halt_holds_the_measured_lift_even_after_settling() -> peppygen::Result<()> {
+    let mut rig = Rig::start(0.1).await?;
+    let target = move_lift::GoalRequestData {
+        settle_tolerance_m: 0.002,
+        ..target(0.101)
+    };
+    let goal = move_lift::send_goal(&rig.harness, &target, DEFAULT_FEEDBACK_BOUND, BUDGET).await?;
+    assert!(goal.accepted, "{:?}", goal.refusal);
+    rig.advance(8).await?;
+    let outcome = goal.get_result(BUDGET).await?.outcome;
+    assert!(
+        matches!(outcome, move_lift::ResultOutcome::Completed(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(rig.commanded, target.joint_position);
+    rig.fleet.halt("operator");
+    let hold = command_at!(rig.lift.joint_setpoints, rig.now());
+    assert_eq!(hold.positions, [rig.position]);
+    assert_eq!(hold.velocities, [0.0]);
+    rig.harness.shutdown().await
+}

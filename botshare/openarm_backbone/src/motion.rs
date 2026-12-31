@@ -511,7 +511,7 @@ impl Motion {
         }
     }
 
-    pub fn step(&self, signal: Signal) -> Option<LiftStep> {
+    pub fn step(&self, signal: Signal, fleet_hold: Option<String>) -> Option<LiftStep> {
         let mut s = lock_ignoring_poison(&self.state);
         // Admission takes the same lock before reading the start time.
         let ns = clock::now_ns()?;
@@ -527,7 +527,11 @@ impl Motion {
             }
         } else {
             report = s.lift.advance(ns);
-            let signal = if s.lift.active() && matches!(signal, Signal::Run) {
+            // A queued hold can predate the active goal. Its own subscription
+            // determines whether the hold interrupts it.
+            let signal = if !s.lift.active() {
+                fleet_hold.map_or(signal, Signal::Cancel)
+            } else if matches!(signal, Signal::Run) {
                 if let Some(reason) = s
                     .goal
                     .as_ref()
