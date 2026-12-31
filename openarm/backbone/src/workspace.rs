@@ -30,7 +30,7 @@ use workspace_core::reach::{self as rule, ArmSolver, Attempt, Solves, Unobstruct
 use workspace_core::surface_block::ArmBodies;
 use workspace_core::{Camera, CameraFacts, Depth, Limits, REACH_TOLERANCE, Reach};
 
-use crate::robot::{ARMS, LIMBS};
+use arm_control_core::robot::{ARMS, LIMBS};
 
 /// Why the design gives the workspace no one perception camera it can place.
 #[derive(Debug, PartialEq, thiserror::Error)]

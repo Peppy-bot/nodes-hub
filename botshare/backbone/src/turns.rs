@@ -3,21 +3,31 @@
 //! and the control loop is the node's own, stepped by hand on the harness's
 //! clock.
 
-use super::*;
-
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::Poll;
+use std::time::SystemTime;
 
-use control_core::robot_tree::Placer;
-use frame_tree::{StaticMessage, TransformRecord};
+use base_control_core::control::{self, WheelState};
+use base_control_core::failure::FailureKind;
+use base_control_core::streams::setpoint_event;
+use base_control_core::test_support::clear_gate;
+use base_control_core::transforms::robot_frame;
+use control_core::move_slot::MoveSlot;
+use control_core::node_clock::wire_from_ns;
+use control_core::robot_tree::{Placer, RobotTree};
+use frame_tree::{Publisher as TreePublisher, StaticMessage, TransformRecord};
 use peppygen::consumed_topics::drive_link::drive_setpoints;
 use peppygen::fixtures::harness::{Config, Harness, Mocks};
+use peppygen::{NodeRunner, Result, Turn};
 use peppylib::testing::{HarnessClock, MockTurns};
+use tokio::sync::oneshot;
 
-use crate::config::BaseParameters;
-use crate::streams::setpoint_event;
-use crate::test_rig::{clear_gate, params};
-use crate::transforms::robot_frame;
+use crate::parameters::params;
+use crate::port::{BaseStatus, Event, Publishers, Writer};
+use crate::streams::velocity;
+
+type Base = control::Base<Publishers>;
 
 const STEP_NS: i64 = 50_000_000;
 const START_NS: i64 = 1_000_000_000;
@@ -32,6 +42,7 @@ struct Loop {
     placer: Arc<Placer>,
     status: BaseStatus,
     slot: MoveSlot,
+    tree: Arc<RobotTree>,
     harness: Harness,
     _mocks: Mocks,
     now_ns: i64,
@@ -60,12 +71,13 @@ impl Loop {
         )
         .await
         .expect("the harness starts the loop");
-        let (base, placer, status, slot) = built.await.expect("the loop is built");
+        let (base, placer, status, slot, tree) = built.await.expect("the loop is built");
         let mut this = Self {
             base,
             placer,
             status,
             slot,
+            tree,
             harness,
             _mocks: mocks,
             now_ns: START_NS - STEP_NS,
@@ -82,14 +94,10 @@ impl Loop {
             .tick(self.now_ns as u64)
             .await
             .expect("the clock ticks");
-        let wheels = WheelState {
-            positions: [0.0; 2],
-            timestamp_ns: self.now_ns,
-            received_ns: Some(self.now_ns),
-            steps_back: 0,
-        };
+        let wheels = WheelState::parse([0.0; 2], wire_from_ns(self.now_ns), Some(self.now_ns), 0)
+            .expect("a finite measurement");
         self.base.handle(Event::Wheels(wheels)).await;
-        self.base.advance(self.now_ns, 0, false).await;
+        self.base.advance(self.now_ns, 0).await;
     }
 
     async fn steps(&mut self, count: usize) {
@@ -100,9 +108,7 @@ impl Loop {
 
     /// The setpoint of `forward` (m/s) in `frame`, stamped now.
     fn setpoint(&self, frame: Option<&str>, forward: f64) -> drive_setpoints::Message {
-        let (_, motion_epoch) =
-            self.status
-                .drive_state(&self.base.follower, self.now_ns, &self.slot);
+        let (_, motion_epoch) = self.base.drive_state(self.now_ns);
         drive_setpoints::Message {
             frame: frame.map(str::to_owned),
             timestamp: Some(wire_from_ns(self.now_ns)),
@@ -117,10 +123,17 @@ impl Loop {
         let (placer, status, slot) = (self.placer.clone(), self.status.clone(), self.slot.clone());
         let turn = turn.clone();
         Box::pin(async move {
-            setpoint_event(&placer, &status, &slot, turn, setpoint)
-                .await
-                .expect("a velocity that the tree places")
-                .expect("a setpoint of the base's epoch")
+            setpoint_event::<Publishers>(
+                &placer,
+                &status,
+                &slot,
+                Writer(turn),
+                setpoint.motion_epoch,
+                velocity(setpoint),
+            )
+            .await
+            .expect("a velocity that the tree places")
+            .expect("a setpoint of the base's epoch")
         })
     }
 
@@ -152,9 +165,7 @@ impl Loop {
             [0.0; 3],
             [0.0, 0.0, 0.0, 1.0],
         );
-        self.base
-            .publishers
-            .tree()
+        self.tree
             .take_static(
                 &publisher,
                 &StaticMessage {
@@ -167,7 +178,7 @@ impl Loop {
     }
 
     fn speed(&self) -> f64 {
-        self.base.limits.last_velocity().linear_x()
+        self.base.velocity().linear_x()
     }
 
     /// The kind of the refusal of a goal now, if one is refused.
@@ -183,11 +194,11 @@ impl Loop {
     }
 }
 
-type Parts = (Base, Arc<Placer>, BaseStatus, MoveSlot);
+type Parts = (Base, Arc<Placer>, BaseStatus, MoveSlot, Arc<RobotTree>);
 
 async fn build(params: peppygen::Parameters, runner: Arc<NodeRunner>) -> Result<Parts> {
     let instance_clock = peppygen::clock::init(&runner).await?;
-    let parameters = BaseParameters::parse(&params).expect("the rig's parameters");
+    let parameters = crate::config::parse(&params).expect("the rig's parameters");
     let config = parameters
         .configure("botshare_base", SystemTime::UNIX_EPOCH)
         .expect("the bundled base");
@@ -196,9 +207,13 @@ async fn build(params: peppygen::Parameters, runner: Arc<NodeRunner>) -> Result<
     let status = BaseStatus::new(clear_gate(), 1);
     let slot = MoveSlot::default();
     let publishers = Publishers::declare(&runner, tree.clone()).await?;
-    let placer = Arc::new(Placer::new(tree, robot_frame(), parameters.lookup_timeout));
+    let placer = Arc::new(Placer::new(
+        tree.clone(),
+        robot_frame(),
+        parameters.lookup_timeout,
+    ));
     let base = Base::new(Arc::new(config), status.clone(), slot.clone(), publishers);
-    Ok((base, placer, status, slot))
+    Ok((base, placer, status, slot, tree))
 }
 
 fn assert_speed(actual: f64, expected: f64) {

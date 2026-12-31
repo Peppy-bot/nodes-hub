@@ -16,7 +16,7 @@ use std::sync::Arc;
 use control_core::halt::HoldEdge;
 use peppygen::NodeRunner;
 
-use crate::status::BaseStatus;
+use crate::port::BaseStatus;
 
 /// Follow the fleet into the halt gate until the node stops.
 pub fn follow(

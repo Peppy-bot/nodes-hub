@@ -4,10 +4,10 @@
 //! the channels, and spawns the services answered from bringup (workspace) plus the
 //! coordination loop, every action handler and every stream listener, gated on the
 //! robot's readiness and on the first fleet listing. All motion and stream logic
-//! lives in the sibling modules; this is only the assembly.
+//! runs in arm_control_core and the listeners wired here.
 
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use control_core::fault::Fault;
@@ -34,24 +34,24 @@ use tracing::{error, info};
 use workspace_core::surface_block::ArmBodies;
 
 use crate::actions;
-use crate::coordinator::{self, ArmChannels};
-use crate::fleet::{self, FleetHold, HoldChange};
+use crate::fleet;
 use crate::follow::follow_tree;
-use crate::goal_queue::goal_queue;
-use crate::governor;
 use crate::identity;
-use crate::liveness;
-use crate::path_checks::PathChecks;
-use crate::planner::{PathGuard, PlanConfig, Planner};
-use crate::robot::{self, ARMS, LIMBS};
 use crate::startup;
 use crate::streams;
-use crate::streams::{LeaderActivity, Leaders};
-use crate::transforms::JointTransforms;
-use crate::types::limb_names;
 use crate::upstream::UpstreamMode;
 use crate::workspace::Workspace;
 use crate::workspace_service;
+use arm_control_core::coordinator::{self, ArmChannels};
+use arm_control_core::fleet::{FleetHold, HoldChange};
+use arm_control_core::goal_queue::goal_queue;
+use arm_control_core::governor;
+use arm_control_core::liveness;
+use arm_control_core::planner::{PlanConfig, Planner};
+use arm_control_core::robot::{self, ARMS, LIMBS};
+use arm_control_core::streams::{LeaderActivity, Leaders};
+use arm_control_core::transforms::JointTransforms;
+use arm_control_core::types::limb_names;
 
 /// The fastest the coordination loop is driven. It paces the same CAN FD arms
 /// as openarm_arm.
@@ -521,9 +521,6 @@ fn run(
     let launch_config = governor_settings.launch_config();
     let governor = governor::Governor::build(description, meshes_dir, governor_settings)
         .map_err(NodeError::Governor)?;
-    // The joint paths are checked beside the coordination loop, on a copy of
-    // the governor's collision model.
-    let path_checker: Arc<Mutex<dyn PathGuard>> = Arc::new(Mutex::new(governor.path_checker()));
     info!(
         "self-collision governor ready (d_stop_m={} d_safe_m={} default {})",
         launch_config.d_stop,
@@ -557,6 +554,7 @@ fn run(
     {
         return Err(NodeError::JointLimits);
     }
+    let readings = crate::clock::readings(clock.clone());
     let plan_cfg = |limits| PlanConfig {
         cycle_period,
         max_joint_velocity_rad_s,
@@ -565,7 +563,7 @@ fn run(
         limits,
         start_tolerance_rad: start_tolerance.get(),
         robot_frame,
-        clock: clock.clone(),
+        clock: readings.clone(),
     };
     let planners = models.map(|arm, model| Planner::new(arm, model, plan_cfg(limits[arm])));
 
@@ -657,25 +655,33 @@ fn run(
                 follower_window,
                 gripper_state_txs,
             );
-            let control = coordinator::run(
-                runner.clone(),
-                governor,
-                planners,
-                channels,
-                request_rx,
-                PathChecks::new(path_checker),
-                config_rx,
-                joint_transforms,
-                tree,
-                hold_changes,
-                coordinator::RunConfig {
-                    cycle_period,
-                    follower_window,
-                    velocity_filter_cutoff_hz,
-                },
-                clock.clone(),
-                token.clone(),
-            );
+            let control_runner = runner.clone();
+            let loop_clock = readings.clone();
+            let control = async move {
+                let publishers =
+                    crate::publish::Publishers::declare(&control_runner, joint_transforms, tree)
+                        .await?;
+                coordinator::run(
+                    publishers,
+                    governor,
+                    planners,
+                    channels,
+                    request_rx,
+                    config_rx,
+                    None,
+                    hold_changes,
+                    coordinator::RunConfig {
+                        cycle_period,
+                        follower_window,
+                        velocity_filter_cutoff_hz,
+                    },
+                    loop_clock,
+                    crate::clock::Instance(clock),
+                    control_runner.cancellation_token().cancelled(),
+                )
+                .await
+                .map_err(|reason| peppygen::Error::Node(reason.into()))
+            };
             set.spawn(with_the_reports_read_first(
                 joint_states,
                 gripper_states,
@@ -685,11 +691,11 @@ fn run(
             // each handler reads when it admits a goal.
             let arm_leaders = Leaders {
                 activity: arm_activity,
-                clock: clock.clone(),
+                clock: readings.clone(),
             };
             let gripper_leaders = Leaders {
                 activity: gripper_activity,
-                clock,
+                clock: readings,
             };
             set.spawn(actions::arm::run_move_arm_joints(
                 runner.clone(),
@@ -721,12 +727,12 @@ fn run(
             // The limbs the posture moves claim and command: move_to_ready the
             // arms alone, and move_to_home the grippers, which it closes, then
             // the arms.
-            let posture_arms = actions::postures::Limbs {
+            let posture_arms = arm_control_core::actions::postures::Limbs {
                 goal_txs,
                 move_slots,
                 leaders: arm_leaders.clone(),
             };
-            let posture_grippers = actions::postures::Limbs {
+            let posture_grippers = arm_control_core::actions::postures::Limbs {
                 goal_txs: gripper_goal_txs.clone(),
                 move_slots: gripper_move_slots.clone(),
                 leaders: gripper_leaders.clone(),

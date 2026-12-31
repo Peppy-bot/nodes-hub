@@ -12,7 +12,8 @@
 //! names, in a frame at a time, is placed in the robot frame by the robot's
 //! tree, which the backbone follows on its other_transforms link.
 //!
-//! The library crate exists so the harness-driven integration tests can boot
+//! [`arm_control_core`] runs the planners, moves and collision governor.
+//! The harness-driven integration tests boot
 //! the node in-process: [`setup`] is the node's whole entry point, and
 //! `src/main.rs` only hands it to `NodeBuilder::run` with the fault the node
 //! exits with.
@@ -20,29 +21,20 @@
 #![forbid(unsafe_code)]
 
 mod actions;
-mod arm_order;
-mod coordinator;
+mod clock;
 mod failure;
 mod fleet;
 mod follow;
-mod goal_queue;
-mod governor;
-mod gripper_move;
+mod goals;
+#[cfg(test)]
+mod gripper_tests;
 mod identity;
-mod liveness;
 mod node;
-mod path_checks;
-mod placement;
-mod planner;
 mod publish;
-mod robot;
-mod settle;
 mod startup;
 mod streams;
 #[cfg(test)]
 mod test_support;
-mod transforms;
-mod types;
 mod upstream;
 mod workspace;
 mod workspace_service;

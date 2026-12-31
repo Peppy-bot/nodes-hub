@@ -3,12 +3,15 @@
 //! names the robot's model on robot_identity and serves its description, the fleet has
 //! given its first listing, and the initializer reports the robot ready on robot_ready,
 //! spawn the control loop, the stream listeners, the action handlers and the robot stop
-//! for that model's base. All motion lives in the sibling modules; this is only the
-//! assembly.
+//! for that model's base. The shared base controller runs the motion loop.
 
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use base_control_core::config::{BaseConfig, BaseParameters, ConfigError};
+use base_control_core::control::{self, Base};
+use base_control_core::model::ModelError;
+use base_control_core::transforms::robot_frame;
 use control_core::fault::Fault;
 use control_core::halt::{HaltGate, serve_once_listed};
 use control_core::move_slot::MoveSlot;
@@ -21,17 +24,13 @@ use tokio::task::JoinSet;
 use tracing::{error, info};
 
 use crate::actions;
-use crate::config::{BaseConfig, BaseParameters, ConfigError};
-use crate::control::{self, Base, Publishers};
 use crate::fleet;
 use crate::follow::follow_tree;
 use crate::identity;
-use crate::model::ModelError;
+use crate::port::{BaseStatus, Publishers};
 use crate::services;
 use crate::startup;
-use crate::status::BaseStatus;
 use crate::streams;
-use crate::transforms::robot_frame;
 
 /// Everything this node refuses to run on: a parameter, by name, or the
 /// runtime's own failure, passed through unchanged. A refusal `setup`
@@ -100,7 +99,7 @@ async fn assemble(
     // limiter, is this instance's bound clock.
     let instance_clock = peppygen::clock::init(&runner).await?;
     let started = SystemTime::now();
-    let parameters = BaseParameters::parse(&params)?;
+    let parameters = crate::config::parse(&params)?;
     // The robot's tree, on the same clock, filled from the start, so a goal's
     // placement finds every transform published since.
     let tree_clock = control_core::node_clock!(runner, instance_clock);
@@ -154,8 +153,8 @@ async fn run_once_identified(
     let Some(identified) = identity::identify(&runner, &parameters, started).await else {
         return;
     };
-    let config = match identified {
-        Ok(config) => Arc::new(config),
+    let (config, footprint) = match identified {
+        Ok((config, footprint)) => (Arc::new(config), footprint),
         Err(refusal) => return fault.raise(refusal, || token.cancel()),
     };
     info!(
@@ -172,6 +171,7 @@ async fn run_once_identified(
     tokio::spawn(services::serve_describe_base(
         runner.clone(),
         config.clone(),
+        footprint,
     ));
     let listed = status.gate().clone();
     serve_once_listed(token.cancelled(), &listed, move || async move {
@@ -202,10 +202,27 @@ async fn run(
 
     let mut set = JoinSet::new();
     {
-        let clock = clock.clone();
+        let mut ticks = clock.clone();
+        let count = clock.clone();
+        let period = std::time::Duration::from_nanos(config.step_ns.unsigned_abs());
+        let mut steps = clock
+            .steps(period)
+            .expect("the limiter steps every 1 to 50 ms");
         let token = token.clone();
         spawn_supervised(&mut set, async move {
-            control::run(base, events_rx, clock, token.cancelled()).await;
+            control::run(
+                base,
+                events_rx,
+                async move || {
+                    ticks.next_tick().await;
+                },
+                async move || {
+                    steps.next_step().await;
+                },
+                move || count.steps_back(),
+                token.cancelled(),
+            )
+            .await;
         });
     }
     spawn_supervised(
