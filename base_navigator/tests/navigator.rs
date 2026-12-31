@@ -688,19 +688,27 @@ async fn a_goal_while_the_bases_mode_holds_it_is_refused_naming_the_mode() {
 
 // base_navigation's refusals (parts_within_footprint): a goal while
 // drive_states reports parts_within_footprint false is refused with
-// precondition_failed, naming postures' move_to_home.
+// precondition_failed even while an arm goal holds the base.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_goal_while_a_limb_is_outside_the_footprint_is_refused_naming_move_to_home() {
     let mut rig = Rig::start(Scene::open()).await;
     rig.ready().await;
+    rig.world.base.follow_state = FollowState::FollowerGoal;
     rig.world.base.parts_within_footprint = false;
     rig.step().await;
     let refusal = rig.refusal(&goal(1.0, 0.0)).await;
     assert_eq!(refusal.kind, FailureKind::PreconditionFailed, "{refusal:?}");
     assert_names(
         &refusal.message,
-        &["parts_within_footprint false", "move_to_home"],
+        &["parts_within_footprint false", "robot.move_to_home"],
     );
+
+    rig.world.base.parts_within_footprint = true;
+    rig.world.base.follow_state = FollowState::Following;
+    rig.step().await;
+    let next = rig.send_when_ready(&goal(1.0, 0.0)).await;
+    rig.run_until_ended().await;
+    outcome::navigate_to_pose::completed(&outcome::navigate_to_pose::result_of(&next).await);
     rig.shutdown().await;
 }
 
@@ -849,6 +857,7 @@ const CENTERED_FOOTPRINT: [[f64; 2]; 4] =
 /// botshare's depth camera at its front, 0.144 m up, pitched 10 degrees
 /// down.
 const BOTSHARE_FRONT: Mount = Mount {
+    carried_by: "",
     name: "front",
     position: [0.387, 0.0, 0.144],
     yaw_rad: 0.0,
@@ -1090,6 +1099,7 @@ async fn botshare_stays_clear_when_the_final_turn_would_cross_the_step_down() {
 /// with the lens Waldo renders it by: 640 x 400 pixels, 313.937 pixels a unit
 /// along each axis, millimeter counts from 0.17 through 20 m.
 const BOTSHARE_BASE_CAMERA: Mount = Mount {
+    carried_by: "",
     name: "base_camera",
     position: [0.387, 0.0, 0.144],
     yaw_rad: 0.0,
@@ -1612,6 +1622,80 @@ const BOTSHARE_LIDAR: LidarMount = LidarMount {
     lens: LIDAR_LENS,
     carried_by: "",
 };
+
+fn openamrobot_settings() -> peppygen::Parameters {
+    peppygen::Parameters {
+        max_obstacle_height_m: 2.0,
+        ..params()
+    }
+}
+
+// The bottom of the box is above the lowered head and below the raised head.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn openamrobot_marks_a_box_above_the_lidar_and_below_the_raised_head() {
+    let high = Box3::new([2.125, -0.25, 1.35], [2.3, 0.25, 1.5]);
+    let mut rig = Rig::start_with_lidars(
+        openamrobot_settings(),
+        Scene::with(&[high]),
+        &[BOTSHARE_BASE_CAMERA],
+        &[BOTSHARE_LIDAR],
+        measured_rectangle(BOTSHARE_FOOTPRINT),
+    )
+    .await;
+    rig.ready().await;
+    let grid = rig.get_grid(None).await.expect("the grid in odom");
+    assert_eq!(cost_at(&grid, [2.125, 0.025]), 254);
+    rig.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn openamrobot_frames_from_a_camera_on_the_lift_change_no_grid_cells() {
+    // The carriage at full stroke, looking down 30 degrees.
+    let focal = 180.0 / 26.0_f64.to_radians().tan();
+    let head = Mount {
+        name: "head_camera",
+        carried_by: "lift",
+        position: [0.30, 0.0, 1.573],
+        yaw_rad: 0.0,
+        pitch_rad: PI / 6.0,
+        lens: DepthLens {
+            height: 360,
+            fx: focal,
+            fy: focal,
+            cy: 179.5,
+            min_depth_m: 0.1,
+            max_depth_m: 15.0,
+            ..BOTSHARE_BASE_CAMERA.lens
+        },
+    };
+    let mut rig = Rig::start_with(
+        openamrobot_settings(),
+        Scene::open(),
+        &[head],
+        measured_rectangle(BOTSHARE_FOOTPRINT),
+    )
+    .await;
+    let refusal = rig
+        .refusal_once(&goal(1.0, 0.0), |failure| {
+            failure.message.contains("carries")
+        })
+        .await;
+    assert_eq!(
+        refusal.kind,
+        FailureKind::ResourceUnavailable,
+        "{refusal:?}"
+    );
+    assert_names(&refusal.message, &["head_camera", "\"lift\" carries"]);
+    let before = rig.get_grid(None).await.unwrap().costs;
+    rig.world.scene = Scene::with(&[BOX_AHEAD]);
+    rig.steps(5).await;
+    let after = rig.get_grid(None).await.unwrap();
+    assert!(
+        after.costs == before,
+        "a lift camera frame changed the grid"
+    );
+    rig.shutdown().await;
+}
 
 // base_navigation's sensors: a 2-D lidar alone feeds the grid, so in a room
 // whose walls the lidar sees, a navigation drives the base around a box the
@@ -2485,6 +2569,24 @@ async fn a_hold_cancels_the_navigation(hold: FollowState) {
         &rig.world.setpoints_in(held.at_ns..resumed_ns),
         &format!("{hold:?}, from its first report until the next navigation streams"),
     );
+    rig.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_robot_stop_before_the_first_plan_prevents_a_delayed_start() {
+    let mut rig = Rig::start_held(Scene::open()).await;
+    let handle = rig.send_when_ready(&goal(2.0, 0.0)).await;
+    rig.run_on(1).await;
+    rig.world.until_plans_asked(1).await;
+    rig.world.base.follow_state = FollowState::RobotStop;
+    rig.run_until_ended().await;
+    let result = outcome::navigate_to_pose::result_of(&handle).await;
+    let (reason, _) = outcome::navigate_to_pose::cancelled(&result);
+    assert_names(reason, &["robot_stop"]);
+    rig.world.base.follow_state = FollowState::Following;
+    rig.world.release_plans(1);
+    rig.steps(helpers::mock_base::steps_in(1.0)).await;
+    assert_streams_nothing(&rig.world.setpoints_in(..), "the stopped goal");
     rig.shutdown().await;
 }
 

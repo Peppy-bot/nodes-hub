@@ -127,6 +127,16 @@ impl Rig {
         Ok(goal)
     }
 
+    fn forward(&self, motion_epoch: u64) -> drive_setpoints::Message {
+        drive_setpoints::Message {
+            frame: None,
+            timestamp: Some(self.now()),
+            linear_velocity: [0.1, 0., 0.],
+            angular_velocity: [0.; 3],
+            motion_epoch,
+        }
+    }
+
     async fn drive(&self) -> peppygen::Result<drive_base::GoalHandle> {
         let goal = drive_base::GoalRequestData {
             velocity: peppygen::exposed_actions::base_motion::drive_base::GoalVelocity {
@@ -295,6 +305,9 @@ async fn lift_holds_drive_and_one_stop_cancels_and_holds_the_measured_height()
         rig.drive().await?.refusal.unwrap().kind,
         drive_base::FailureKind::PreconditionFailed
     );
+    rig.position = rig.commanded;
+    rig.report_lift(0.018).await?;
+    rig.step_without_lift().await?;
     assert_eq!(rig.stop().await?, ["lift"]);
     let result = goal.get_result(BUDGET).await?.outcome;
     let move_lift::ResultOutcome::Cancelled { reason, data } = result else {
@@ -478,13 +491,7 @@ async fn late_drive_writer_blocks_lifting_and_losing_its_turn_stops_the_base()
         .turn()
         .expect("writer has the turn");
     let motion_epoch = rig.advance(5).await?.motion_epoch;
-    let command = drive_setpoints::Message {
-        frame: None,
-        timestamp: Some(rig.now()),
-        linear_velocity: [0.1, 0., 0.],
-        angular_velocity: [0.; 3],
-        motion_epoch,
-    };
+    let command = rig.forward(motion_epoch);
     publisher.publish(&command).await?;
     rig.await_leader_stream().await?;
     rig.advance(10).await?;
@@ -546,6 +553,128 @@ async fn both_arms_and_a_gripper_move_together_and_share_one_stop() -> peppygen:
         "{result:?}"
     );
     rig.harness.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_old_home_sample_cannot_clear_a_newer_extended_arm() -> peppygen::Result<()> {
+    let mut rig = Rig::start(0.).await?;
+    let home = rig.left;
+    let at_home = rig.now();
+    rig.step().await?;
+    rig.left[1] = -1.;
+    rig.step_until("left arm outside the footprint", |_, state| {
+        !state.parts_within_footprint
+    })
+    .await?;
+    rig.left = home;
+    rig.replay = Some((Limb::LeftArm, at_home));
+    let replayed = rig.advance(3).await?;
+    assert!(!replayed.parts_within_footprint);
+    assert_eq!(replayed.follow_state, "follower_goal");
+    rig.replay = None;
+    rig.step_until("fresh home sample", |_, state| {
+        state.parts_within_footprint && state.follow_state == "following"
+    })
+    .await?;
+    rig.harness.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_stop_holds_the_drive_writer_and_arm_in_either_order() -> peppygen::Result<()> {
+    enum Order {
+        Arm,
+        Drive,
+        StopBeforeMotion,
+    }
+    for order in [Order::Arm, Order::Drive, Order::StopBeforeMotion] {
+        let mut rig = Rig::start(0.).await?;
+        let writer = rig
+            .harness
+            .devices
+            .drive_link
+            .writer_as("navigator", WriteAccess::WhileLinked)
+            .await?;
+        let publisher = drive_setpoints::Publisher::declare(&writer).await?;
+        let epoch = rig.advance(5).await?.motion_epoch;
+        let request = arm("left_arm", rig.left);
+        if matches!(order, Order::Drive) {
+            publisher.publish(&rig.forward(epoch)).await?;
+            rig.await_leader_stream().await?;
+            rig.advance(10).await?;
+            assert!(
+                command_at!(rig.base.joint_setpoints, rig.now())
+                    .velocities
+                    .iter()
+                    .all(|v| *v > 0.)
+            );
+        }
+        let goal =
+            move_arm_joints::send_goal(&rig.harness, &request, DEFAULT_FEEDBACK_BOUND, BUDGET)
+                .await?;
+        if matches!(order, Order::Drive) {
+            assert_eq!(
+                goal.refusal.unwrap().kind,
+                move_arm_joints::FailureKind::LeaderStreaming
+            );
+            assert_eq!(rig.stop().await?, ["base"]);
+        } else {
+            assert!(goal.accepted, "{:?}", goal.refusal);
+            publisher.publish(&rig.forward(epoch)).await?;
+            if matches!(order, Order::Arm) {
+                rig.wait_for_wrist_motion(|left, _| left > 0.).await?;
+            }
+            assert!(rig.stop().await?.iter().any(|name| name == "left_arm"));
+            let result = goal.get_result(BUDGET).await?.outcome;
+            assert!(
+                matches!(&result, move_arm_joints::ResultOutcome::Cancelled { reason, .. } if reason == "stopped: operator"),
+                "{result:?}"
+            );
+        }
+        // The last command from the navigator can arrive during the stop.
+        publisher.publish(&rig.forward(epoch)).await?;
+        // Follow the arm across the entire stop, including the end of the
+        // drive link's half-second hold.
+        for tick in 1..=65 {
+            let state = rig.step().await?;
+            assert_eq!(
+                rig.left_command.as_ref().expect("live left arm").positions,
+                rig.left
+            );
+            if tick == 1 {
+                assert_eq!(state.follow_state, "robot_stop");
+            }
+            if tick == 65 {
+                assert_eq!(state.follow_state, "following");
+                assert_eq!(state.mode, "standing");
+            }
+        }
+
+        // Idle wheels can be silent. The first new command bounds the interval
+        // in which every wheel command must be zero.
+        let resumed = rig.now();
+        publisher.publish(&rig.forward(epoch)).await?;
+        rig.await_leader_stream().await?;
+        rig.advance(10).await?;
+        timeout(BUDGET, async {
+            loop {
+                let (_, command) = rig
+                    .base
+                    .joint_setpoints
+                    .next()
+                    .await?
+                    .expect("wheel command");
+                if command.timestamp > resumed {
+                    assert!(command.velocities.iter().all(|v| *v > 0.));
+                    return peppygen::Result::Ok(());
+                }
+                assert_eq!(command.velocities, [0.; 2]);
+            }
+        })
+        .await
+        .expect("a fresh navigation command reaches the wheels")?;
+        rig.harness.shutdown().await?;
+    }
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -650,15 +779,7 @@ async fn resetting_the_clock_prevents_replay_of_the_lift_trajectory_and_drive_co
         .writer_as("operator", WriteAccess::WhileLinked)
         .await?;
     let publisher = drive_setpoints::Publisher::declare(&writer).await?;
-    publisher
-        .publish(&drive_setpoints::Message {
-            frame: None,
-            timestamp: Some(rig.now()),
-            linear_velocity: [0.1, 0., 0.],
-            angular_velocity: [0.; 3],
-            motion_epoch: before.motion_epoch,
-        })
-        .await?;
+    publisher.publish(&rig.forward(before.motion_epoch)).await?;
     rig.advance(10).await?;
     let goal = rig.move_lift(0.2).await?;
     assert!(

@@ -180,7 +180,9 @@ load_map, then set_initial_pose or reinitialize_global_localization. Poses in an
 placed in odom by the tree at the goal's timestamp, refused with the lookup's kind, then with
 `rejected` for a pose outside the grid of the floor centered on the base. Then expiry of
 drive_states, base_silence and each silent sensor; the write access to the base; base_mode,
-parts_within_footprint, fleet_hold, robot_stop and follower_goal. A goal refused for fleet_hold
+parts_within_footprint, fleet_hold, robot_stop and follower_goal. When `parts_within_footprint` is false,
+call `robot.move_to_home` and wait for `drive_states` to report containment before retrying.
+A goal refused for fleet_hold
 says that the stack is halted, or the base's node has no fleet listing: `peppy stack list` tells
 which. A check that several poses fail names the first of them, `poses[i]` by its place in the list
 as sent. A compute_path is a request and moves no base: it is checked in the same order up to and
