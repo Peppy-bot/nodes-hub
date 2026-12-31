@@ -27,6 +27,15 @@ fn target(joint_position: f64) -> move_lift::GoalRequestData {
     }
 }
 
+fn open_left_gripper() -> move_gripper::GoalRequestData {
+    move_gripper::GoalRequestData {
+        gripper_name: "left_gripper".into(),
+        opening: 1.,
+        max_effort: None,
+        settle_timeout_s: 1.,
+    }
+}
+
 fn arm(name: &str, mut joints: [f64; 7]) -> move_arm_joints::GoalRequestData {
     joints[6] += 0.05;
     move_arm_joints::GoalRequestData {
@@ -412,12 +421,7 @@ async fn both_arms_and_a_gripper_move_together_and_share_one_stop() -> peppygen:
     let mut rig = Rig::start(0.).await?;
     let left = arm("left_arm", rig.left);
     let right = arm("right_arm", rig.right);
-    let grip = move_gripper::GoalRequestData {
-        gripper_name: "left_gripper".into(),
-        opening: 1.,
-        max_effort: None,
-        settle_timeout_s: 1.,
-    };
+    let grip = open_left_gripper();
     let (left, right, grip) = tokio::try_join!(
         move_arm_joints::send_goal(&rig.harness, &left, DEFAULT_FEEDBACK_BOUND, BUDGET),
         move_arm_joints::send_goal(&rig.harness, &right, DEFAULT_FEEDBACK_BOUND, BUDGET),
@@ -692,10 +696,14 @@ async fn lifting_and_stopping_preserve_a_grippers_closing_command_and_effort()
     rig.harness.shutdown().await
 }
 
-async fn assert_mount_failure(goal: move_arm_joints::GoalHandle) -> peppygen::Result<()> {
+async fn assert_mount_failure(
+    goal: move_arm_joints::GoalHandle,
+    kind: move_arm_joints::FailureKind,
+    part: &str,
+) -> peppygen::Result<()> {
     let result = goal.get_result(BUDGET).await?.outcome;
     assert!(
-        matches!(&result, move_arm_joints::ResultOutcome::Failed(failure) if failure.kind == move_arm_joints::FailureKind::ResourceUnavailable),
+        matches!(&result, move_arm_joints::ResultOutcome::Failed(failure) if failure.kind == kind && failure.message.contains(part)),
         "{result:?}"
     );
     Ok(())
@@ -709,19 +717,39 @@ async fn arm_motion_fails_when_only_the_lift_falls_silent() -> peppygen::Result<
     for _ in 0..55 {
         rig.step_without_lift().await?;
     }
-    assert_mount_failure(goal).await?;
+    assert_mount_failure(
+        goal,
+        move_arm_joints::FailureKind::ResourceUnavailable,
+        "lift",
+    )
+    .await?;
     rig.harness.shutdown().await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn arm_motion_fails_when_the_lift_starts_moving() -> peppygen::Result<()> {
     let mut rig = Rig::start(0.1).await?;
+    let grip = move_gripper::send_goal(
+        &rig.harness,
+        &open_left_gripper(),
+        DEFAULT_FEEDBACK_BOUND,
+        BUDGET,
+    )
+    .await?;
+    assert!(grip.accepted, "{:?}", grip.refusal);
     let goal = rig.start_arm_move().await?;
+    assert!(command_at!(rig.left_gripper.gripper_setpoints, rig.now()).opening > 0.25);
     for _ in 0..5 {
         rig.report_lift(0.015).await?;
         rig.step_without_lift().await?;
     }
-    assert_mount_failure(goal).await?;
+    let result = grip.get_result(BUDGET).await?.outcome;
+    assert!(
+        matches!(&result, move_gripper::ResultOutcome::Failed(failure)
+        if failure.kind == move_gripper::FailureKind::AttemptFailed && failure.message.contains("lift")),
+        "{result:?}"
+    );
+    assert_mount_failure(goal, move_arm_joints::FailureKind::AttemptFailed, "lift").await?;
     rig.harness.shutdown().await
 }
 
@@ -734,6 +762,6 @@ async fn arm_motion_fails_when_the_wheels_start_turning() -> peppygen::Result<()
         rig.step().await?;
     }
     assert_eq!(rig.step().await?.mode, "moving");
-    assert_mount_failure(goal).await?;
+    assert_mount_failure(goal, move_arm_joints::FailureKind::AttemptFailed, "base").await?;
     rig.harness.shutdown().await
 }

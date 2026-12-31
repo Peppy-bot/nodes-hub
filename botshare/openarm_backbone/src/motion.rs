@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use arm_control_core::failure::{Failure as ArmFailure, FailureKind as ArmKind};
+use arm_control_core::liveness::MountFailure;
 use arm_control_core::planner::POSTURE_SETTLE;
 use arm_control_core::robot::ARMS;
 use arm_control_core::streams::{ArmState, GripperState, LeaderActivity};
@@ -406,19 +407,36 @@ impl Motion {
         }
     }
 
-    pub fn arm_mount_height(&self) -> Option<f64> {
+    pub fn arm_mount_height(&self) -> Result<f64, MountFailure> {
         let s = lock_ignoring_poison(&self.state);
-        let ns = clock::now_ns()?;
+        let silent = MountFailure::Unavailable("wait for a fresh lift measurement before retrying");
+        let ns = clock::now_ns().ok_or(silent)?;
         if s.resets != self.clock.steps_back() {
-            return None;
+            return Err(silent);
         }
+        let height = s.lift.measured(ns).ok_or(silent)?.position;
         // Idle arms still follow the carriage for telemetry and collision checks.
-        if (s.planned() || s.streaming(self.clock.monotonic()))
-            && (!s.lift.at_rest(ns) || self.fleet.base.check_held(ns).is_err())
-        {
-            return None;
+        if s.planned() || s.streaming(self.clock.monotonic()) {
+            if !s.lift.at_rest(ns) {
+                return Err(MountFailure::Moving(
+                    "the lift moved. Wait for the lift to settle before retrying",
+                ));
+            }
+            // The arm coordinator cancels goals on a fleet hold.
+            if let Err(failure) = self.fleet.base.check_held(ns)
+                && !self.fleet.base.gate().holds()
+            {
+                return Err(match failure.kind {
+                    BaseKind::PreconditionFailed => MountFailure::Moving(
+                        "the base moved. Wait for the wheels to stop before retrying",
+                    ),
+                    _ => MountFailure::Unavailable(
+                        "wait for fresh wheel measurements before retrying",
+                    ),
+                });
+            }
         }
-        Some(s.lift.measured(ns)?.position)
+        Ok(height)
     }
 
     pub fn observe(&self, state: LiftState, ns: i64) -> bool {

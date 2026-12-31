@@ -22,7 +22,8 @@ endpoint, stops or loses write access.
 
 The same checks apply to planned moves and manual control. The backbone
 rechecks each moving group's conditions while it runs. If the wheels or
-lift start moving during an arm move, the arm move ends. A drive
+lift start moving during an arm move, it ends with `attempt_failed`. A
+missing measurement ends the move with `resource_unavailable`. A drive
 writer streams for 0.5 s after its last valid command and a limb writer
 for 0.25 s, up to the end of its turn. Stop the conflicting stream and
 wait for its window to pass before retrying a refused goal. A dropped
