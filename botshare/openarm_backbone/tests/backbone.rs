@@ -1,0 +1,703 @@
+//! Contract-level checks of the combined base, lift and limb coordinator.
+
+mod helpers;
+
+use std::error::Error;
+use std::time::Duration;
+
+use helpers::{BUDGET, Limb, MODEL, Rig, boot, command_at};
+use peppygen::fixtures::consumed_topics::{
+    drive_link::drive_setpoints, leader_left_arm::joint_setpoints,
+};
+use peppygen::fixtures::exposed_actions::{
+    base_motion::drive_base,
+    lift_motion::move_lift,
+    limb_motion::{move_arm_joints, move_gripper},
+};
+use peppygen::fixtures::exposed_services::{lift_state::describe_lift, robot_stop::stop};
+use peppygen::{DEFAULT_FEEDBACK_BOUND, WriteAccess};
+use tokio::time::timeout;
+
+fn target(joint_position: f64) -> move_lift::GoalRequestData {
+    move_lift::GoalRequestData {
+        joint_position,
+        duration_s: 0.,
+        settle_tolerance_m: 0.000001,
+        settle_timeout_s: 1.,
+    }
+}
+
+fn arm(name: &str, mut joints: [f64; 7]) -> move_arm_joints::GoalRequestData {
+    joints[6] += 0.05;
+    move_arm_joints::GoalRequestData {
+        arm_name: name.into(),
+        joint_positions: joints,
+        duration_s: 2.,
+        settle_tolerances_rad: [0.01; 7],
+        settle_timeout_s: 1.,
+        contact_gap_m: None,
+    }
+}
+
+impl Rig {
+    async fn move_lift(&self, position: f64) -> peppygen::Result<move_lift::GoalHandle> {
+        move_lift::send_goal(
+            &self.harness,
+            &target(position),
+            DEFAULT_FEEDBACK_BOUND,
+            BUDGET,
+        )
+        .await
+    }
+
+    async fn travel(&mut self, request: f64, expected: f64) -> peppygen::Result<()> {
+        let goal = self.move_lift(request).await?;
+        assert!(goal.accepted, "{:?}", goal.refusal);
+        for _ in 0..8 {
+            self.step().await?;
+            assert!((self.commanded - self.position).abs() <= 0.018 * 0.01 + f64::EPSILON);
+            self.position = self.commanded;
+        }
+        let result = goal.get_result(BUDGET).await?.outcome;
+        let move_lift::ResultOutcome::Completed(data) = result else {
+            panic!("lift travel: {result:?}");
+        };
+        assert_eq!(data.final_joint_position, expected);
+        assert!(data.action_time.is_finite() && data.action_time >= 0.);
+        assert_eq!(self.position, expected);
+        Ok(())
+    }
+
+    async fn drive(&self) -> peppygen::Result<drive_base::GoalHandle> {
+        let goal = drive_base::GoalRequestData {
+            velocity: peppygen::exposed_actions::base_motion::drive_base::GoalVelocity {
+                frame: None,
+                timestamp: None,
+                linear_velocity: [0.1, 0., 0.],
+                angular_velocity: [0.; 3],
+            },
+            hold_duration_s: 1.,
+            settle_timeout_s: 1.,
+        };
+        drive_base::send_goal(&self.harness, &goal, DEFAULT_FEEDBACK_BOUND, BUDGET).await
+    }
+
+    async fn stop(&self) -> peppygen::Result<Vec<String>> {
+        let request = stop::RequestData {
+            reason: Some("operator".into()),
+        };
+        Ok(stop::poll(&self.harness, &request, BUDGET).await?.stopped)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn base_only_model_is_refused_with_the_supported_model() -> peppygen::Result<()> {
+    let (harness, _mocks, fault) = boot("botshare_base").await?;
+    timeout(
+        BUDGET,
+        harness.node_runner().cancellation_token().cancelled(),
+    )
+    .await
+    .expect("incompatible model ends the node");
+    let reason = fault.take().expect("startup fault");
+    let source: &(dyn Error + 'static) = reason.as_ref();
+    let message = std::iter::successors(Some(source), |&error| error.source())
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(": ");
+    assert!(
+        message.contains("botshare_base") && message.contains(MODEL),
+        "{message}"
+    );
+    harness.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn controller_free_start_reports_all_parts_and_refuses_incompatible_pose_writer()
+-> peppygen::Result<()> {
+    let mut rig = Rig::start(0.2).await?;
+    let drive = rig.step().await?;
+    assert!(rig.harness.devices.drive_link.writer().is_none());
+    assert_eq!(drive.follow_state, "following");
+    assert!(drive.parts_within_footprint);
+    let base = timeout(BUDGET, rig.harness.emitted.base_state_base_states.next())
+        .await
+        .expect("base state")?
+        .unwrap();
+    assert_eq!(base.mode, "standing");
+    assert_eq!(
+        base.odometry_start_timestamp,
+        drive.odometry_start_timestamp
+    );
+    let limbs = timeout(BUDGET, rig.harness.emitted.limb_state_limb_states.next())
+        .await
+        .expect("limb state")?
+        .unwrap();
+    assert_eq!(limbs.arm_names, ["left_arm", "right_arm"]);
+    assert_eq!(limbs.joint_positions, [rig.left, rig.right].concat());
+    assert_eq!(limbs.gripper_openings, [0.25; 2]);
+
+    let lift = describe_lift::poll(&rig.harness, BUDGET).await?;
+    assert_eq!(lift.lift_name, "lift");
+    assert_eq!(lift.joint_name, "lift_joint");
+    assert_eq!((lift.lower_limit, lift.upper_limit), (0., 0.35));
+    assert_eq!((lift.max_velocity, lift.max_effort), (0.018, 800.));
+    assert_eq!(lift.step_length, 0.175);
+    let states = lift
+        .named_states
+        .into_iter()
+        .map(|s| (s.name, s.joint_position))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        states,
+        [
+            ("L1000".into(), 0.),
+            ("L1175".into(), 0.175),
+            ("L1350".into(), 0.35)
+        ]
+    );
+
+    let device = &rig.harness.devices.leader_left_arm_pose;
+    let refusal = device
+        .writer_as("operator", WriteAccess::OnDemand)
+        .await
+        .expect_err("joint mode refuses pose commands");
+    let peppygen::Error::WriteAccessRefused { reason, .. } = refusal else {
+        panic!("expected a refusal with a reason: {refusal}");
+    };
+    assert!(
+        reason.contains("upstream_mode")
+            && reason.contains("joints")
+            && reason.contains("leader_left_arm"),
+        "{reason}"
+    );
+    assert!(device.writer().is_none());
+    rig.harness.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lift_refuses_invalid_requests_and_clamps_a_half_millimeter_overrun() -> peppygen::Result<()>
+{
+    let mut rig = Rig::start(0.349).await?;
+    let refusal = rig
+        .move_lift(0.352)
+        .await?
+        .refusal
+        .expect("outside the stroke");
+    assert_eq!(refusal.kind, move_lift::FailureKind::Rejected);
+    assert!(
+        refusal.message.contains("0 and 0.35"),
+        "{}",
+        refusal.message
+    );
+    for goal in [
+        move_lift::GoalRequestData {
+            duration_s: 61.,
+            ..target(0.35)
+        },
+        move_lift::GoalRequestData {
+            settle_tolerance_m: 0.,
+            ..target(0.35)
+        },
+    ] {
+        let handle =
+            move_lift::send_goal(&rig.harness, &goal, DEFAULT_FEEDBACK_BOUND, BUDGET).await?;
+        assert_eq!(
+            handle.refusal.unwrap().kind,
+            move_lift::FailureKind::Rejected
+        );
+    }
+    rig.travel(0.3505, 0.35).await?;
+    rig.harness.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lift_reaches_the_measured_height_and_moves_the_carriage_by_the_urdf_offset()
+-> peppygen::Result<()> {
+    let mut rig = Rig::start(0.199).await?;
+    rig.travel(0.2, 0.2).await?;
+    rig.report_lift(0.).await?;
+    let frame = rig.transform(rig.now(), "lift_carriage_link").await?;
+    assert_eq!(frame.frame, "lift_column_base_link");
+    assert_eq!(frame.position, [0., 0., 0.53 + 0.2]);
+    assert_eq!(frame.orientation, [0., 0., 0., 1.]);
+    rig.harness.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lift_holds_drive_and_one_stop_cancels_and_holds_the_measured_height()
+-> peppygen::Result<()> {
+    let mut rig = Rig::start(0.1).await?;
+    let goal = rig.move_lift(0.2).await?;
+    assert!(goal.accepted, "{:?}", goal.refusal);
+    assert_eq!(rig.advance(5).await?.follow_state, "follower_goal");
+    assert!(rig.commanded > rig.position);
+    assert_eq!(
+        rig.drive().await?.refusal.unwrap().kind,
+        drive_base::FailureKind::PreconditionFailed
+    );
+    assert_eq!(rig.stop().await?, ["lift"]);
+    let result = goal.get_result(BUDGET).await?.outcome;
+    let move_lift::ResultOutcome::Cancelled { reason, data } = result else {
+        panic!("expected stop to cancel the lift: {result:?}");
+    };
+    assert_eq!(reason, "stopped: operator");
+    assert_eq!(data.final_joint_position, rig.position);
+    for _ in 0..10 {
+        rig.step().await?;
+        assert_eq!(rig.commanded, rig.position);
+    }
+    rig.harness.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn losing_the_lift_turn_ends_travel_even_on_a_paused_clock() -> peppygen::Result<()> {
+    let mut rig = Rig::start(0.1).await?;
+    let goal = rig.move_lift(0.2).await?;
+    assert!(goal.accepted, "{:?}", goal.refusal);
+    rig.advance(5).await?;
+    assert!(rig.commanded > rig.position);
+    rig.lift.device.free().await;
+    let end = goal.get_result(BUDGET).await?.outcome;
+    assert!(
+        matches!(&end, move_lift::ResultOutcome::Failed(f) if f.kind == move_lift::FailureKind::ResourceUnavailable),
+        "{end:?}"
+    );
+    assert_eq!(
+        rig.move_lift(0.2).await?.refusal.unwrap().kind,
+        move_lift::FailureKind::ResourceUnavailable
+    );
+    assert_eq!(
+        rig.drive().await?.refusal.unwrap().kind,
+        drive_base::FailureKind::ResourceUnavailable
+    );
+    rig.lift
+        .device
+        .link(
+            &rig.harness.node_producer_ref(),
+            "lift",
+            WriteAccess::WhileLinked,
+        )
+        .await?;
+    let runner = rig.harness.node_runner();
+    let lift = peppygen::write_access::lift::bound_producer(runner);
+    assert!(
+        timeout(
+            BUDGET,
+            peppygen::write_access::lift::wait_linked(runner, lift)
+        )
+        .await
+        .expect("lift relink")?
+    );
+    rig.position = 0.125;
+    rig.step().await?;
+    assert_eq!(rig.commanded, rig.position);
+    rig.harness.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn drive_goal_excludes_the_lift_and_stops_at_the_wheels() -> peppygen::Result<()> {
+    let mut rig = Rig::start(0.).await?;
+    let goal = rig.drive().await?;
+    assert!(goal.accepted, "{:?}", goal.refusal);
+    assert_eq!(
+        rig.move_lift(0.2).await?.refusal.unwrap().kind,
+        move_lift::FailureKind::PreconditionFailed
+    );
+    rig.advance(10).await?;
+    assert!(
+        command_at!(rig.base.joint_setpoints, rig.now())
+            .velocities
+            .iter()
+            .all(|v| *v > 0.)
+    );
+    assert_eq!(rig.stop().await?, ["base"]);
+    rig.advance(5).await?;
+    assert_eq!(
+        command_at!(rig.base.joint_setpoints, rig.now()).velocities,
+        [0.; 2]
+    );
+    let result = goal.get_result(BUDGET).await?.outcome;
+    assert!(
+        matches!(&result, drive_base::ResultOutcome::Cancelled {reason,..} if reason=="stopped: operator"),
+        "{result:?}"
+    );
+    rig.harness.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn simultaneous_drive_and_lift_admit_exactly_one_group() -> peppygen::Result<()> {
+    let rig = Rig::start(0.).await?;
+    let (drive, lift) = tokio::try_join!(rig.drive(), rig.move_lift(0.2))?;
+    assert_ne!(drive.accepted, lift.accepted);
+    if drive.accepted {
+        assert_eq!(
+            lift.refusal.unwrap().kind,
+            move_lift::FailureKind::PreconditionFailed
+        );
+    } else {
+        assert_eq!(
+            drive.refusal.unwrap().kind,
+            drive_base::FailureKind::PreconditionFailed
+        );
+    }
+    assert_eq!(rig.stop().await?.len(), 1);
+    rig.harness.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_drive_writer_blocks_lifting_and_losing_its_turn_stops_the_base()
+-> peppygen::Result<()> {
+    let mut rig = Rig::start(0.).await?;
+    let writer = rig
+        .harness
+        .devices
+        .drive_link
+        .writer_as("controller", WriteAccess::WhileLinked)
+        .await?;
+    let publisher = drive_setpoints::Publisher::declare(&writer).await?;
+    let turn = rig
+        .harness
+        .devices
+        .drive_link
+        .turn()
+        .expect("writer has the turn");
+    let motion_epoch = rig.advance(5).await?.motion_epoch;
+    let command = drive_setpoints::Message {
+        frame: None,
+        timestamp: Some(rig.now()),
+        linear_velocity: [0.1, 0., 0.],
+        angular_velocity: [0.; 3],
+        motion_epoch,
+    };
+    publisher.publish(&command).await?;
+    rig.advance(10).await?;
+    assert!(
+        command_at!(rig.base.joint_setpoints, rig.now())
+            .velocities
+            .iter()
+            .all(|v| *v > 0.)
+    );
+    assert_eq!(
+        rig.move_lift(0.2).await?.refusal.unwrap().kind,
+        move_lift::FailureKind::LeaderStreaming
+    );
+    writer.stop().await?;
+    assert!(rig.harness.devices.drive_link.writer().is_none());
+    publisher.publish_in_turn(turn, &command).await?;
+    rig.advance(5).await?;
+    assert_eq!(
+        command_at!(rig.base.joint_setpoints, rig.now()).velocities,
+        [0.; 2]
+    );
+    let lift = rig.move_lift(0.2).await?;
+    assert!(lift.accepted, "{:?}", lift.refusal);
+    assert_eq!(rig.stop().await?, ["lift"]);
+    rig.harness.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn both_arms_and_a_gripper_move_together_and_share_one_stop() -> peppygen::Result<()> {
+    let mut rig = Rig::start(0.).await?;
+    let left = arm("left_arm", rig.left);
+    let right = arm("right_arm", rig.right);
+    let grip = move_gripper::GoalRequestData {
+        gripper_name: "left_gripper".into(),
+        opening: 1.,
+        max_effort: None,
+        settle_timeout_s: 1.,
+    };
+    let (left, right, grip) = tokio::try_join!(
+        move_arm_joints::send_goal(&rig.harness, &left, DEFAULT_FEEDBACK_BOUND, BUDGET),
+        move_arm_joints::send_goal(&rig.harness, &right, DEFAULT_FEEDBACK_BOUND, BUDGET),
+        move_gripper::send_goal(&rig.harness, &grip, DEFAULT_FEEDBACK_BOUND, BUDGET),
+    )?;
+    assert!(left.accepted, "{:?}", left.refusal);
+    assert!(right.accepted, "{:?}", right.refusal);
+    assert!(grip.accepted, "{:?}", grip.refusal);
+    assert_eq!(rig.advance(10).await?.follow_state, "follower_goal");
+    let at = rig.now();
+    assert!(command_at!(rig.left_arm.joint_setpoints, at).positions[6] > rig.left[6]);
+    assert!(command_at!(rig.right_arm.joint_setpoints, at).positions[6] > rig.right[6]);
+    assert!(command_at!(rig.left_gripper.gripper_setpoints, at).opening > 0.25);
+    assert_eq!(
+        rig.move_lift(0.2).await?.refusal.unwrap().kind,
+        move_lift::FailureKind::PreconditionFailed
+    );
+    assert_eq!(rig.stop().await?, ["left_arm", "left_gripper", "right_arm"]);
+    for goal in [left, right] {
+        let result = goal.get_result(BUDGET).await?.outcome;
+        assert!(
+            matches!(&result, move_arm_joints::ResultOutcome::Cancelled { reason, .. } if reason == "stopped: operator"),
+            "{result:?}"
+        );
+    }
+    let result = grip.get_result(BUDGET).await?.outcome;
+    assert!(
+        matches!(&result, move_gripper::ResultOutcome::Cancelled { reason, .. } if reason == "stopped: operator"),
+        "{result:?}"
+    );
+    rig.harness.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replaying_older_states_from_any_one_limb_loses_containment_until_it_reports_again()
+-> peppygen::Result<()> {
+    let mut rig = Rig::start(0.).await?;
+    for limb in [
+        Limb::LeftArm,
+        Limb::RightArm,
+        Limb::LeftGripper,
+        Limb::RightGripper,
+    ] {
+        rig.replay = Some((limb, rig.now() - Duration::from_millis(30)));
+        let drive = rig.advance(15).await?;
+        assert!(!drive.parts_within_footprint, "{limb:?}");
+        assert_eq!(drive.follow_state, "follower_goal", "{limb:?}");
+        assert_eq!(
+            rig.move_lift(0.2).await?.refusal.unwrap().kind,
+            move_lift::FailureKind::ResourceUnavailable,
+            "{limb:?}"
+        );
+        rig.replay = None;
+        let fresh = rig.advance(5).await?;
+        assert!(fresh.parts_within_footprint, "{limb:?}");
+        assert_eq!(fresh.follow_state, "following", "{limb:?}");
+    }
+    rig.harness.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fleet_halt_cancels_the_lift_and_refuses_a_new_move() -> peppygen::Result<()> {
+    let mut rig = Rig::start(0.).await?;
+    let goal = rig.move_lift(0.2).await?;
+    assert!(goal.accepted, "{:?}", goal.refusal);
+    rig.advance(5).await?;
+    rig.fleet.halt("operator");
+    let result = goal.get_result(BUDGET).await?.outcome;
+    assert!(
+        matches!(&result, move_lift::ResultOutcome::Cancelled { reason, .. } if reason.contains("operator")),
+        "{result:?}"
+    );
+    assert_eq!(rig.step().await?.follow_state, "fleet_hold");
+    assert_eq!(
+        rig.move_lift(0.2).await?.refusal.unwrap().kind,
+        move_lift::FailureKind::Halted
+    );
+    rig.harness.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn measured_lift_motion_blocks_drive_before_the_next_control_tick() -> peppygen::Result<()> {
+    let mut rig = Rig::start(0.1).await?;
+    rig.report_lift(0.015).await?;
+    let drive = rig.drive().await?;
+    let refusal = drive
+        .refusal
+        .expect("the newest lift measurement excludes drive");
+    assert_eq!(refusal.kind, drive_base::FailureKind::PreconditionFailed);
+    rig.harness.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resetting_the_clock_prevents_replay_of_the_lift_trajectory_and_drive_commands()
+-> peppygen::Result<()> {
+    let mut rig = Rig::start(0.).await?;
+    let lift = rig.move_lift(0.2).await?;
+    assert!(lift.accepted, "{:?}", lift.refusal);
+    let before = rig.advance(5).await?;
+    assert!(rig.commanded > 0.);
+    rig.reset().await?;
+    let result = lift.get_result(BUDGET).await?.outcome;
+    assert!(
+        matches!(&result, move_lift::ResultOutcome::Failed(failure) if failure.kind == move_lift::FailureKind::ResourceUnavailable),
+        "{result:?}"
+    );
+    rig.position = 0.125;
+    let after = rig.advance(10).await?;
+    assert_ne!(before.motion_epoch, after.motion_epoch);
+    assert_eq!(rig.commanded, rig.position);
+    assert_eq!(after.follow_state, "following");
+
+    let writer = rig
+        .harness
+        .devices
+        .drive_link
+        .writer_as("operator", WriteAccess::WhileLinked)
+        .await?;
+    let publisher = drive_setpoints::Publisher::declare(&writer).await?;
+    publisher
+        .publish(&drive_setpoints::Message {
+            frame: None,
+            timestamp: Some(rig.now()),
+            linear_velocity: [0.1, 0., 0.],
+            angular_velocity: [0.; 3],
+            motion_epoch: before.motion_epoch,
+        })
+        .await?;
+    rig.advance(10).await?;
+    let goal = rig.move_lift(0.2).await?;
+    assert!(
+        goal.accepted,
+        "the old motion epoch must not take the base: {:?}",
+        goal.refusal
+    );
+    assert_eq!(rig.stop().await?, ["lift"]);
+    rig.harness.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wheels_and_lift_reporting_without_limbs_do_not_authorize_motion() -> peppygen::Result<()> {
+    let mut rig = Rig::idle(0.1).await?;
+    let state = rig.step_without_limbs().await?;
+    assert!(!state.parts_within_footprint);
+    assert_eq!(state.follow_state, "follower_goal");
+    assert_eq!(
+        rig.move_lift(0.2).await?.refusal.unwrap().kind,
+        move_lift::FailureKind::ResourceUnavailable
+    );
+    assert_eq!(
+        rig.drive().await?.refusal.unwrap().kind,
+        drive_base::FailureKind::ResourceUnavailable
+    );
+    assert!(rig.advance(20).await?.parts_within_footprint);
+    rig.harness.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn manual_arm_control_excludes_both_lift_and_drive() -> peppygen::Result<()> {
+    let mut rig = Rig::start(0.).await?;
+    let writer = rig
+        .harness
+        .devices
+        .leader_left_arm
+        .writer_as("operator", WriteAccess::WhileLinked)
+        .await?;
+    let publisher = joint_setpoints::Publisher::declare(&writer).await?;
+    let mut joints = rig.left;
+    joints[6] += 0.05;
+    publisher
+        .publish(&joint_setpoints::Message {
+            timestamp: rig.now(),
+            positions: joints.to_vec(),
+            velocities: Vec::new(),
+            efforts: Vec::new(),
+        })
+        .await?;
+    let state = rig.advance(5).await?;
+    assert_eq!(state.follow_state, "follower_goal");
+    assert!(command_at!(rig.left_arm.joint_setpoints, rig.now()).positions[6] > rig.left[6]);
+    assert_eq!(
+        rig.move_lift(0.2).await?.refusal.unwrap().kind,
+        move_lift::FailureKind::LeaderStreaming
+    );
+    assert_eq!(
+        rig.drive().await?.refusal.unwrap().kind,
+        drive_base::FailureKind::LeaderStreaming
+    );
+    writer.stop().await?;
+    assert_eq!(rig.advance(5).await?.follow_state, "following");
+    rig.harness.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lift_stops_when_one_arm_leaves_home() -> peppygen::Result<()> {
+    let mut rig = Rig::start(0.).await?;
+    let goal = rig.move_lift(0.2).await?;
+    assert!(goal.accepted, "{:?}", goal.refusal);
+    rig.advance(5).await?;
+    assert!(rig.commanded > rig.position);
+    rig.left[6] += 0.25;
+    rig.advance(5).await?;
+    let result = goal.get_result(BUDGET).await?.outcome;
+    assert!(
+        matches!(&result, move_lift::ResultOutcome::Failed(failure) if failure.kind == move_lift::FailureKind::PreconditionFailed),
+        "{result:?}"
+    );
+    assert_eq!(rig.commanded, rig.position);
+    assert_eq!(
+        rig.move_lift(0.2).await?.refusal.unwrap().kind,
+        move_lift::FailureKind::PreconditionFailed
+    );
+    rig.harness.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lifting_and_stopping_preserve_a_grippers_closing_command_and_effort()
+-> peppygen::Result<()> {
+    let mut rig = Rig::start(0.).await?;
+    // An object keeps the jaws at 0.25 through the squeeze and the lift.
+    let squeeze = move_gripper::GoalRequestData {
+        gripper_name: "left_gripper".into(),
+        opening: 0.,
+        max_effort: Some(1.5),
+        settle_timeout_s: 1.,
+    };
+    let grip =
+        move_gripper::send_goal(&rig.harness, &squeeze, DEFAULT_FEEDBACK_BOUND, BUDGET).await?;
+    assert!(grip.accepted, "{:?}", grip.refusal);
+    rig.advance(10).await?;
+    let closing = command_at!(rig.left_gripper.gripper_setpoints, rig.now());
+    assert_eq!((closing.opening, closing.max_effort), (0., 1.5));
+    rig.advance(30).await?;
+    let result = grip.get_result(BUDGET).await?.outcome;
+    let move_gripper::ResultOutcome::Completed(data) = result else {
+        panic!("the jaws stopped short: {result:?}");
+    };
+    assert!(data.settled);
+    assert_eq!(data.final_opening, 0.25);
+    let lift = rig.move_lift(0.2).await?;
+    assert!(lift.accepted, "{:?}", lift.refusal);
+    rig.advance(10).await?;
+    assert!(rig.commanded > rig.position);
+    assert_eq!(rig.stop().await?, ["lift"]);
+    // The next explicit opening delimits the stream without an idle-time guess.
+    let stopped = rig.now();
+    let open = move_gripper::GoalRequestData {
+        opening: 1.,
+        ..squeeze
+    };
+    let release =
+        move_gripper::send_goal(&rig.harness, &open, DEFAULT_FEEDBACK_BOUND, BUDGET).await?;
+    assert!(release.accepted, "{:?}", release.refusal);
+    rig.advance(5).await?;
+    timeout(BUDGET, async {
+        loop {
+            let (_, command) = rig
+                .left_gripper
+                .gripper_setpoints
+                .next()
+                .await?
+                .expect("gripper_setpoints");
+            if command.timestamp > stopped && command.opening > 0. {
+                break;
+            }
+            assert_eq!((command.opening, command.max_effort), (0., 1.5));
+        }
+        peppygen::Result::Ok(())
+    })
+    .await
+    .expect("opening after the stop")?;
+    rig.harness.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn arm_motion_fails_when_only_the_lift_falls_silent() -> peppygen::Result<()> {
+    let mut rig = Rig::start(0.1).await?;
+    let request = arm("left_arm", rig.left);
+    let goal =
+        move_arm_joints::send_goal(&rig.harness, &request, DEFAULT_FEEDBACK_BOUND, BUDGET).await?;
+    assert!(goal.accepted, "{:?}", goal.refusal);
+    rig.advance(5).await?;
+    assert!(command_at!(rig.left_arm.joint_setpoints, rig.now()).positions[6] > rig.left[6]);
+    // Only the lift falls silent, past its 0.5 s reporting window.
+    for _ in 0..55 {
+        rig.step_without_lift().await?;
+    }
+    let result = goal.get_result(BUDGET).await?.outcome;
+    assert!(
+        matches!(&result, move_arm_joints::ResultOutcome::Failed(failure) if failure.kind == move_arm_joints::FailureKind::ResourceUnavailable),
+        "{result:?}"
+    );
+    rig.harness.shutdown().await
+}
