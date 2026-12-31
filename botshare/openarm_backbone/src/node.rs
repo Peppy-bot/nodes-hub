@@ -27,7 +27,7 @@ use crate::{
     base,
     fleet::Fleet,
     lift,
-    motion::{Limbs, Motion},
+    motion::{LimbWriter, Limbs, Motion},
 };
 use base_control_core::config::BaseParameters;
 use control_core::footprint::Footprint;
@@ -49,7 +49,7 @@ use arm_control_core::governor;
 use arm_control_core::liveness;
 use arm_control_core::planner::{PlanConfig, Planner};
 use arm_control_core::robot::{self, ARMS, LIMBS};
-use arm_control_core::streams::{LeaderActivity, Leaders};
+use arm_control_core::streams::Leaders;
 use arm_control_core::transforms::JointTransforms;
 use arm_control_core::types::limb_names;
 
@@ -534,16 +534,16 @@ fn run(
     let gripper_fresh = PerArm::from_fn(|_| Arc::new(AtomicBool::new(false)));
     let (config_tx, config_rx) = watch::channel(launch_config);
 
-    let arm_activity = PerArm::from_fn(|_| LeaderActivity::default());
-    let gripper_activity = PerArm::from_fn(|_| LeaderActivity::default());
+    let arm_activity = PerArm::from_fn(|_| LimbWriter::default());
+    let gripper_activity = PerArm::from_fn(|_| LimbWriter::default());
     let (goal_txs, channels) = PerArm::from_fn(|arm| {
         let (goal_tx, goals) = goal_queue(1);
         let (gripper_goal_tx, gripper_goals) = goal_queue(1);
         let channels = ArmChannels {
             command: command_txs[arm].clone(),
             gripper_command: gripper_command_txs[arm].clone(),
-            leader: arm_activity[arm].clone(),
-            gripper_leader: gripper_activity[arm].clone(),
+            leader: arm_activity[arm].followed.clone(),
+            gripper_leader: gripper_activity[arm].followed.clone(),
             measured: measured_txs[arm].subscribe(),
             gripper: gripper_state_txs[arm].subscribe(),
             goals,
@@ -669,11 +669,11 @@ fn run(
                 control,
             ));
             let arm_leaders = Leaders {
-                activity: arm_activity,
+                activity: arm_activity.clone().map(|_, writer| writer.arrived),
                 clock: readings.clone(),
             };
             let gripper_leaders = Leaders {
-                activity: gripper_activity,
+                activity: gripper_activity.clone().map(|_, writer| writer.arrived),
                 clock: readings,
             };
             set.spawn(actions::arm::run_move_arm_joints(
@@ -739,7 +739,7 @@ fn run(
                 gripper_goal_txs,
                 gripper_move_slots,
                 gripper_fresh.clone(),
-                gripper_leaders.clone(),
+                gripper_leaders,
             ));
             set.spawn(actions::stop::run_robot_stop(
                 runner.clone(),
@@ -759,7 +759,7 @@ fn run(
                     placer.clone(),
                     request_tx,
                     fresh.clone(),
-                    arm_leaders.clone(),
+                    arm_leaders,
                 ),
             );
 
@@ -769,7 +769,7 @@ fn run(
                     streams::run_joint_command_listener(
                         runner.clone(),
                         command_txs,
-                        arm_leaders,
+                        arm_activity,
                         motion.clone(),
                     ),
                 ),
@@ -779,7 +779,7 @@ fn run(
                         runner.clone(),
                         placer,
                         command_txs,
-                        arm_leaders,
+                        arm_activity,
                         motion.clone(),
                     ),
                 ),
@@ -789,7 +789,7 @@ fn run(
                 streams::run_gripper_command_listener(
                     runner.clone(),
                     gripper_command_txs,
-                    gripper_leaders,
+                    gripper_activity,
                     motion,
                 ),
             );

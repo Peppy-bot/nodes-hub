@@ -16,7 +16,6 @@ use tracing::error;
 
 use super::failure::Member;
 use super::port::{Drive, Event, Move};
-use crate::clock;
 
 fn drive(
     data: &drive_base::GoalRequestData,
@@ -73,8 +72,7 @@ fn admit<R>(
     let placed_by = status.odometry_start();
     let request = place()?;
     motion.fleet.confirm(runner);
-    motion.refresh_drive();
-    let admitted = status.admit(clock::now_ns(), placed_by, &motion.base_slot)?;
+    let admitted = motion.admit_drive(placed_by)?;
     Ok((request, admitted))
 }
 

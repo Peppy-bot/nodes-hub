@@ -9,13 +9,14 @@ use arm_control_core::planner::POSTURE_SETTLE;
 use arm_control_core::robot::ARMS;
 use arm_control_core::streams::{ArmState, GripperState, LeaderActivity};
 use base_control_core::failure::{Failure as BaseFailure, FailureKind as BaseKind};
+use base_control_core::status::Admitted;
 use control_core::move_slot::MoveSlot;
 use control_core::stream_window::StreamWindow;
 use control_core::sync::lock_ignoring_poison;
 use lift_control_core::{
     End, Failure, FailureKind, LiftControl, LiftGoalFields, LiftState, Signal, Step,
 };
-use peppygen::{NodeRunner, clock::PeppyClock};
+use peppygen::{NodeRunner, Turn, clock::PeppyClock};
 use robot_description::{Outline, PerArm};
 use self_collision_model::SelfCollisionModel;
 use srs_model::{ARM_DOF, JointVec};
@@ -30,13 +31,27 @@ use crate::{
 const STILL_RAD_S: f64 = 0.01;
 type Geometry = SelfCollisionModel<ARM_DOF, ARMS>;
 
+// A valid setpoint counts for admission even when another part holds the
+// robot. Only a followed setpoint can drive the coordinator's command watch.
+#[derive(Clone, Default)]
+pub struct LimbWriter {
+    pub arrived: LeaderActivity,
+    pub followed: LeaderActivity,
+}
+
+pub struct Arrival {
+    at: Instant,
+    resets: u64,
+    epoch: Option<u64>,
+}
+
 pub struct Limbs {
     pub arms: PerArm<watch::Receiver<Option<ArmState>>, ARMS>,
     pub grippers: PerArm<watch::Receiver<Option<GripperState>>, ARMS>,
     pub arm_slots: PerArm<MoveSlot, ARMS>,
     pub gripper_slots: PerArm<MoveSlot, ARMS>,
-    pub arm_activity: PerArm<LeaderActivity, ARMS>,
-    pub gripper_activity: PerArm<LeaderActivity, ARMS>,
+    pub arm_activity: PerArm<LimbWriter, ARMS>,
+    pub gripper_activity: PerArm<LimbWriter, ARMS>,
     pub home: PerArm<JointVec, ARMS>,
     pub window: StreamWindow<Duration>,
 }
@@ -113,6 +128,13 @@ fn lift_refusal(f: BaseFailure) -> Failure {
     )
 }
 
+fn limb_streaming() -> BaseFailure {
+    BaseFailure::new(
+        BaseKind::LeaderStreaming,
+        "stop the arm and gripper streams before driving",
+    )
+}
+
 impl State {
     fn posture(&mut self, now: Instant, now_ns: i64) -> Result<Posture, Failure> {
         let lift = self.lift.measured(now_ns).ok_or_else(stale)?;
@@ -179,20 +201,24 @@ impl State {
                 .any(MoveSlot::is_claimed)
     }
 
-    fn streaming(&self, now: Instant) -> bool {
+    fn writers(&self) -> impl Iterator<Item = &LimbWriter> {
         self.limbs
             .arm_activity
             .iter()
-            .chain(self.limbs.gripper_activity.iter())
-            .any(|a| a.streaming(now))
+            .chain(&self.limbs.gripper_activity)
+    }
+
+    fn streaming(&self, now: Instant) -> bool {
+        self.writers().any(|w| w.arrived.streaming(now))
+    }
+
+    fn following(&self, now: Instant) -> bool {
+        self.writers().any(|w| w.followed.streaming(now))
     }
 
     fn drive(&mut self, now: Instant, ns: i64) -> Result<(), BaseFailure> {
-        if self.streaming(now) {
-            return Err(BaseFailure::new(
-                BaseKind::LeaderStreaming,
-                "stop the arm and gripper streams before driving",
-            ));
+        if self.following(now) {
+            return Err(limb_streaming());
         }
         if self.planned() || self.lift.active() {
             return Err(BaseFailure::new(
@@ -229,13 +255,9 @@ impl State {
             self.limbs.grippers[i].mark_unchanged();
         }
         self.epoch = self.epoch.wrapping_add(1);
-        for activity in self
-            .limbs
-            .arm_activity
-            .iter()
-            .chain(self.limbs.gripper_activity.iter())
-        {
-            activity.forget();
+        for writer in self.writers() {
+            writer.arrived.forget();
+            writer.followed.forget();
         }
     }
 }
@@ -271,10 +293,12 @@ impl Motion {
         }
     }
 
-    pub fn stream_epoch(&self) -> Option<(u64, u64)> {
+    pub fn arrival(&self) -> Arrival {
+        let resets = self.clock.steps_back();
+        let at = self.clock.monotonic();
         let s = lock_ignoring_poison(&self.state);
-        self.arm_ready(&s, false).ok()?;
-        Some((s.epoch, s.resets))
+        let epoch = self.arm_ready(&s, false).is_ok().then_some(s.epoch);
+        Arrival { at, resets, epoch }
     }
 
     pub fn flush(&self) {
@@ -295,6 +319,16 @@ impl Motion {
 
     pub fn refresh_drive(&self) {
         self.update_drive_hold(&mut lock_ignoring_poison(&self.state));
+    }
+
+    pub fn admit_drive(&self, placed_by: Option<SystemTime>) -> Result<Admitted, BaseFailure> {
+        let mut s = lock_ignoring_poison(&self.state);
+        let base = &self.fleet.base;
+        if !base.gate().holds() && s.streaming(self.clock.monotonic()) {
+            return Err(limb_streaming());
+        }
+        self.update_drive_hold(&mut s);
+        base.admit(clock::now_ns(), placed_by, &self.base_slot)
     }
 
     pub fn within(&self, at: SystemTime) -> bool {
@@ -400,10 +434,25 @@ impl Motion {
         result
     }
 
-    pub fn stream(&self, epoch: Option<(u64, u64)>, apply: impl FnOnce()) {
+    pub fn stream(&self, arrival: Arrival, writer: &LimbWriter, turn: &Turn, apply: impl FnOnce()) {
         let s = lock_ignoring_poison(&self.state);
-        if epoch == Some((s.epoch, s.resets)) && self.arm_ready(&s, true).is_ok() {
+        if arrival.resets != s.resets || arrival.resets != self.clock.steps_back() {
+            return;
+        }
+        let Some(_permit) = turn.try_apply() else {
+            return;
+        };
+        let note = |activity: &LeaderActivity| {
+            let turn = turn.clone();
+            activity.note(arrival.at, move || turn.is_active());
+        };
+        note(&writer.arrived);
+        if arrival.epoch == Some(s.epoch)
+            && writer.arrived.streaming(self.clock.monotonic())
+            && self.arm_ready(&s, true).is_ok()
+        {
             apply();
+            note(&writer.followed);
         }
     }
 
@@ -416,7 +465,7 @@ impl Motion {
         }
         let height = s.lift.measured(ns).ok_or(silent)?.position;
         // Idle arms still follow the carriage for telemetry and collision checks.
-        if s.planned() || s.streaming(self.clock.monotonic()) {
+        if s.planned() || s.following(self.clock.monotonic()) {
             if !s.lift.at_rest(ns) {
                 return Err(MountFailure::Moving(
                     "the lift moved. Wait for the lift to settle before retrying",

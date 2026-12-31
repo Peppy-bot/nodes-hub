@@ -24,8 +24,9 @@ use srs_model::JointVec;
 use tokio::sync::watch;
 use tracing::{error, warn};
 
+use crate::motion::LimbWriter;
 use arm_control_core::robot::{ARMS, LIMBS};
-use arm_control_core::streams::{ArmState, GovernorConfig, GripperCommand, GripperState, Leaders};
+use arm_control_core::streams::{ArmState, GovernorConfig, GripperCommand, GripperState};
 use arm_control_core::upstream::Upstream;
 
 struct Report<T> {
@@ -362,7 +363,7 @@ async fn follow_leaders<Raw, Command, Reason: Display, Parsing>(
     next_command: impl AsyncFnMut() -> Received<(Turn, Raw)>,
     parse: impl Fn(Raw) -> Parsing,
     latest: PerArm<watch::Sender<Option<Command>>, ARMS>,
-    leaders: Leaders,
+    leaders: PerArm<LimbWriter, ARMS>,
     motion: crate::motion::Motion,
 ) where
     Parsing: Future<Output = Result<Command, Reason>>,
@@ -373,25 +374,17 @@ async fn follow_leaders<Raw, Command, Reason: Display, Parsing>(
         cancelled,
         next_command,
         move |(turn, raw)| {
-            let epoch = incoming.stream_epoch();
+            let arrival = incoming.arrival();
             let parsing = parse(raw);
-            async move { parsing.await.map(|command| (epoch, turn, command)) }
+            async move { parsing.await.map(|command| (arrival, turn, command)) }
         },
-        move |arm, (epoch, turn, command)| {
-            let Some(_permit) = turn.try_apply() else {
-                return;
-            };
-            motion.stream(epoch, || {
+        move |arm, (arrival, turn, command)| {
+            motion.stream(arrival, &leaders[arm], &turn, || {
                 latest[arm].send_replace(Some(command));
-                leaders.activity[arm].note(leaders.clock.monotonic(), active(turn.clone()));
             });
         },
     )
     .await;
-}
-
-fn active(turn: Turn) -> impl Fn() -> bool {
-    move || turn.is_active()
 }
 
 const POSE_STREAM: &str = "upstream pose_setpoints";
@@ -399,7 +392,7 @@ pub async fn run_pose_command_listener(
     runner: Arc<NodeRunner>,
     placer: Arc<Placer>,
     latest: PerArm<watch::Sender<Option<Upstream>>, ARMS>,
-    leaders: Leaders,
+    leaders: PerArm<LimbWriter, ARMS>,
     motion: crate::motion::Motion,
 ) {
     let [left_arm, right_arm] = slot_arms();
@@ -460,7 +453,7 @@ async fn follow_pose_setpoints(
     next_right: impl AsyncFnMut() -> Received<(Turn, PoseSetpoint)>,
     placer: Arc<Placer>,
     latest: PerArm<watch::Sender<Option<Upstream>>, ARMS>,
-    leaders: Leaders,
+    leaders: PerArm<LimbWriter, ARMS>,
     motion: crate::motion::Motion,
 ) {
     let left_placer = placer.clone();
@@ -487,7 +480,7 @@ async fn follow_pose_setpoints(
 pub async fn run_joint_command_listener(
     runner: Arc<NodeRunner>,
     latest: PerArm<watch::Sender<Option<Upstream>>, ARMS>,
-    leaders: Leaders,
+    leaders: PerArm<LimbWriter, ARMS>,
     motion: crate::motion::Motion,
 ) {
     const WHAT: &str = "upstream joint_setpoints";
@@ -520,7 +513,7 @@ pub async fn run_joint_command_listener(
 pub async fn run_gripper_command_listener(
     runner: Arc<NodeRunner>,
     latest: PerArm<watch::Sender<Option<GripperCommand>>, ARMS>,
-    leaders: Leaders,
+    leaders: PerArm<LimbWriter, ARMS>,
     motion: crate::motion::Motion,
 ) {
     const WHAT: &str = "upstream gripper_setpoints";

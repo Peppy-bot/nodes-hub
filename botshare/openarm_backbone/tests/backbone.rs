@@ -324,6 +324,7 @@ async fn drive_goal_excludes_the_lift_and_stops_at_the_wheels() -> peppygen::Res
         rig.move_lift(0.2).await?.refusal.unwrap().kind,
         move_lift::FailureKind::PreconditionFailed
     );
+    let _writer = send_held_arm_command(&rig).await?;
     rig.advance(10).await?;
     assert!(
         command_at!(rig.base.joint_setpoints, rig.now())
@@ -579,9 +580,7 @@ async fn wheels_and_lift_reporting_without_limbs_do_not_authorize_motion() -> pe
     rig.harness.shutdown().await
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn manual_arm_control_excludes_both_lift_and_drive() -> peppygen::Result<()> {
-    let mut rig = Rig::start(0.).await?;
+async fn send_arm_command(rig: &Rig) -> peppygen::Result<peppylib::testing::MockWriter> {
     let writer = rig
         .harness
         .devices
@@ -599,6 +598,75 @@ async fn manual_arm_control_excludes_both_lift_and_drive() -> peppygen::Result<(
             efforts: Vec::new(),
         })
         .await?;
+    Ok(writer)
+}
+
+async fn send_held_arm_command(rig: &Rig) -> peppygen::Result<peppylib::testing::MockWriter> {
+    let writer = send_arm_command(rig).await?;
+    // Keep the clock still until the refusal acknowledges the command's arrival.
+    timeout(BUDGET, async {
+        loop {
+            match rig
+                .drive()
+                .await?
+                .refusal
+                .expect("another goal holds the base")
+                .kind
+            {
+                drive_base::FailureKind::PreconditionFailed => continue,
+                drive_base::FailureKind::LeaderStreaming => return peppygen::Result::Ok(()),
+                kind => panic!("unexpected drive refusal: {kind:?}"),
+            }
+        }
+    })
+    .await
+    .expect("the arm command arrived")?;
+    Ok(writer)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_arm_command_counts_until_the_window_ends_without_replaying() -> peppygen::Result<()>
+{
+    let mut rig = Rig::start(0.).await?;
+    let lift = rig.move_lift(0.0001).await?;
+    assert!(lift.accepted, "{:?}", lift.refusal);
+    let _writer = send_held_arm_command(&rig).await?;
+
+    rig.advance(2).await?;
+    rig.position = rig.commanded;
+    rig.advance(2).await?;
+    let result = lift.get_result(BUDGET).await?.outcome;
+    assert!(
+        matches!(result, move_lift::ResultOutcome::Completed(_)),
+        "{result:?}"
+    );
+    assert_eq!(
+        rig.move_lift(0.2).await?.refusal.unwrap().kind,
+        move_lift::FailureKind::LeaderStreaming
+    );
+    // Four 10 ms steps have passed. The stream still owns the arm at 250 ms.
+    rig.advance(21).await?;
+    assert_eq!(
+        command_at!(rig.left_arm.joint_setpoints, rig.now()).positions,
+        rig.left
+    );
+    let goal = arm("left_arm", rig.left);
+    let blocked =
+        move_arm_joints::send_goal(&rig.harness, &goal, DEFAULT_FEEDBACK_BOUND, BUDGET).await?;
+    assert_eq!(
+        blocked.refusal.expect("the writer still owns the arm").kind,
+        move_arm_joints::FailureKind::LeaderStreaming
+    );
+    rig.step().await?;
+    rig.start_arm_move().await?;
+    rig.stop().await?;
+    rig.harness.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn manual_arm_control_excludes_both_lift_and_drive() -> peppygen::Result<()> {
+    let mut rig = Rig::start(0.).await?;
+    let writer = send_arm_command(&rig).await?;
     let state = rig.advance(5).await?;
     assert_eq!(state.follow_state, "follower_goal");
     assert!(command_at!(rig.left_arm.joint_setpoints, rig.now()).positions[6] > rig.left[6]);
