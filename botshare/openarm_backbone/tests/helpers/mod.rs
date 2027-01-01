@@ -6,12 +6,15 @@ use std::time::{Duration, SystemTime};
 
 use control_core::fault::Fault;
 use control_core::test_support::fleet::ScriptedFleet;
+use peppygen::consumed_topics;
+use peppygen::exposed_services::limb_motion::check_arm_move::CheckArmMoveTarget;
 use peppygen::fixtures::emitted_topics::{drive_link::drive_states, transforms::transforms};
+use peppygen::fixtures::exposed_services::limb_motion::check_arm_move;
 use peppygen::fixtures::harness::{Config, Harness, Mocks};
 use peppygen::mock::deps::{
     base, left_arm, left_gripper, lift, right_arm, right_gripper, robot_identity, robot_init,
 };
-use peppylib::testing::HarnessClock;
+use peppylib::testing::{HarnessClock, READINESS_TIMEOUT};
 use tokio::time::timeout;
 
 mod parameters;
@@ -89,6 +92,13 @@ macro_rules! command_at {
 }
 pub(crate) use command_at;
 
+struct Arrivals {
+    left_arm: consumed_topics::left_arm::joint_states::Subscription,
+    right_arm: consumed_topics::right_arm::joint_states::Subscription,
+    left_gripper: consumed_topics::left_gripper::gripper_states::Subscription,
+    right_gripper: consumed_topics::right_gripper::gripper_states::Subscription,
+}
+
 pub struct Rig {
     pub harness: Harness,
     pub fleet: ScriptedFleet,
@@ -100,7 +110,9 @@ pub struct Rig {
     pub right_arm: right_arm::Mock,
     pub left_gripper: left_gripper::Mock,
     right_gripper: right_gripper::Mock,
+    arrivals: Arrivals,
     pub left: [f64; 7],
+    pub left_velocity: f64,
     pub right: [f64; 7],
     pub position: f64,
     pub replay: Option<(Limb, SystemTime)>,
@@ -134,25 +146,48 @@ impl Rig {
                 .try_into()
                 .unwrap()
         };
-        let rig = Self {
+        let now_ns = 1_000_000_000;
+        harness.clock.tick(now_ns).await?;
+        let left_arm = deps.left_arm.expect("linked left arm");
+        let right_arm = deps.right_arm.expect("linked right arm");
+        let left_gripper = deps.left_gripper.expect("linked left gripper");
+        let right_gripper = deps.right_gripper.expect("linked right gripper");
+        // Match the real listener before the test opens a second subscription
+        // on the node's session to observe each delivery.
+        macro_rules! arrivals {
+            ($limb:ident, $topic:ident) => {{
+                assert!(
+                    $limb.$topic.wait_for_subscriber(READINESS_TIMEOUT).await?,
+                    concat!("missing listener for ", stringify!($limb))
+                );
+                consumed_topics::$limb::$topic::subscribe(harness.node_runner()).await?
+            }};
+        }
+        let arrivals = Arrivals {
+            left_arm: arrivals!(left_arm, joint_states),
+            right_arm: arrivals!(right_arm, joint_states),
+            left_gripper: arrivals!(left_gripper, gripper_states),
+            right_gripper: arrivals!(right_gripper, gripper_states),
+        };
+        Ok(Self {
             harness,
             fleet,
             base: deps.base,
             wheel_angle: 0.,
             lift: deps.lift,
             commanded: position,
-            left_arm: deps.left_arm.expect("linked left arm"),
-            right_arm: deps.right_arm.expect("linked right arm"),
-            left_gripper: deps.left_gripper.expect("linked left gripper"),
-            right_gripper: deps.right_gripper.expect("linked right gripper"),
+            left_arm,
+            right_arm,
+            left_gripper,
+            right_gripper,
+            arrivals,
             left: home("left_arm"),
+            left_velocity: 0.,
             right: home("right_arm"),
             position,
             replay: None,
-            now_ns: 1_000_000_000,
-        };
-        rig.harness.clock.tick(rig.now_ns).await?;
-        Ok(rig)
+            now_ns,
+        })
     }
 
     pub fn now(&self) -> SystemTime {
@@ -165,32 +200,75 @@ impl Rig {
             .map_or_else(|| self.now(), |(_, stamp)| stamp)
     }
 
-    async fn limbs(&self) -> peppygen::Result<()> {
+    pub async fn limbs(&mut self) -> peppygen::Result<()> {
         macro_rules! report {
-            ($arm:ident, $jaws:ident, $arm_id:ident, $jaw_id:ident, $positions:expr) => {
-                self.$arm
-                    .joint_states
-                    .publish(&$arm::joint_states::Message {
-                        timestamp: self.stamp(Limb::$arm_id),
-                        positions: $positions.to_vec(),
-                        velocities: vec![0.; 7],
-                        efforts: Vec::new(),
-                    })
-                    .await?;
-                self.$jaws
-                    .gripper_states
-                    .publish(&$jaws::gripper_states::Message {
-                        timestamp: self.stamp(Limb::$jaw_id),
-                        opening: 0.25,
-                        effort: 0.,
-                        max_effort: 0.,
-                    })
-                    .await?;
-            };
+            ($limb:ident, $topic:ident, $message:ident) => {{
+                self.$limb.$topic.publish(&$message).await?;
+                let (_, received) = timeout(BUDGET, self.arrivals.$limb.next())
+                    .await
+                    .expect(concat!("report from ", stringify!($limb)))?
+                    .expect("limb subscription");
+                assert_eq!(received.timestamp, $message.timestamp, stringify!($limb));
+            }};
         }
-        report!(left_arm, left_gripper, LeftArm, LeftGripper, self.left);
-        report!(right_arm, right_gripper, RightArm, RightGripper, self.right);
+        macro_rules! side {
+            ($arm:ident, $jaws:ident, $arm_id:ident, $jaw_id:ident, $positions:ident, $speed:expr) => {{
+                let mut velocities = vec![0.; 7];
+                velocities[6] = $speed;
+                let joints = $arm::joint_states::Message {
+                    timestamp: self.stamp(Limb::$arm_id),
+                    positions: self.$positions.to_vec(),
+                    velocities,
+                    efforts: Vec::new(),
+                };
+                let opening = $jaws::gripper_states::Message {
+                    timestamp: self.stamp(Limb::$jaw_id),
+                    opening: 0.25,
+                    effort: 0.,
+                    max_effort: 0.,
+                };
+                report!($arm, joint_states, joints);
+                report!($jaws, gripper_states, opening);
+            }};
+        }
+        side!(
+            left_arm,
+            left_gripper,
+            LeftArm,
+            LeftGripper,
+            left,
+            self.left_velocity
+        );
+        side!(right_arm, right_gripper, RightArm, RightGripper, right, 0.);
         Ok(())
+    }
+
+    // The check takes no move slot. It reports a writer streaming either
+    // the base or the left arm while the simulation clock stands still.
+    pub async fn await_leader_stream(&self) -> peppygen::Result<()> {
+        let probe = check_arm_move::RequestData {
+            arm_name: "left_arm".into(),
+            target: CheckArmMoveTarget {
+                frame: None,
+                timestamp: None,
+                position: [0.3, 0.2, 0.3],
+                orientation: None,
+            },
+            duration_s: 0.,
+        };
+        timeout(BUDGET, async {
+            loop {
+                let Err(error) = check_arm_move::poll(&self.harness, &probe, BUDGET).await else {
+                    continue;
+                };
+                return match check_arm_move::Failure::of(&error) {
+                    Some(f) if f.kind == check_arm_move::FailureKind::LeaderStreaming => Ok(()),
+                    _ => Err(error),
+                };
+            }
+        })
+        .await
+        .expect("a writer streams the base or the left arm")
     }
 
     pub async fn transform(
@@ -257,7 +335,7 @@ impl Rig {
         self.tick().await
     }
 
-    async fn tick(&mut self) -> peppygen::Result<drive_states::Message> {
+    pub async fn tick(&mut self) -> peppygen::Result<drive_states::Message> {
         self.now_ns += STEP_NS;
         let timestamp = self.now();
         self.base
@@ -295,6 +373,23 @@ impl Rig {
     pub async fn reset(&mut self) -> peppygen::Result<()> {
         self.now_ns = STEP_NS;
         self.harness.clock.tick(self.now_ns).await
+    }
+
+    pub async fn step_until(
+        &mut self,
+        expected: &str,
+        reached: impl Fn(&Self, &drive_states::Message) -> bool,
+    ) -> peppygen::Result<()> {
+        timeout(BUDGET, async {
+            loop {
+                let state = self.step().await?;
+                if reached(self, &state) {
+                    return Ok(());
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("waiting for {expected}"))
     }
 
     pub async fn advance(&mut self, steps: usize) -> peppygen::Result<drive_states::Message> {

@@ -392,6 +392,7 @@ async fn late_drive_writer_blocks_lifting_and_losing_its_turn_stops_the_base()
         motion_epoch,
     };
     publisher.publish(&command).await?;
+    rig.await_leader_stream().await?;
     rig.advance(10).await?;
     assert!(
         command_at!(rig.base.joint_setpoints, rig.now())
@@ -476,9 +477,11 @@ async fn replaying_older_states_from_any_one_limb_loses_containment_until_it_rep
             "{limb:?}"
         );
         rig.replay = None;
-        let fresh = rig.advance(5).await?;
-        assert!(fresh.parts_within_footprint, "{limb:?}");
-        assert_eq!(fresh.follow_state, "following", "{limb:?}");
+        rig.step_until(
+            &format!("containment after a fresh {limb:?} report"),
+            |_, state| state.parts_within_footprint && state.follow_state == "following",
+        )
+        .await?;
     }
     rig.harness.shutdown().await
 }
@@ -694,6 +697,7 @@ async fn cancelling_between_ticks_holds_the_arm_despite_a_setpoint_during_its_mo
 async fn manual_arm_control_excludes_both_lift_and_drive() -> peppygen::Result<()> {
     let mut rig = Rig::start(0.).await?;
     let writer = send_arm_command(&rig).await?;
+    rig.await_leader_stream().await?;
     let state = rig.advance(5).await?;
     assert_eq!(state.follow_state, "follower_goal");
     assert!(command_at!(rig.left_arm.joint_setpoints, rig.now()).positions[6] > rig.left[6]);
@@ -718,7 +722,10 @@ async fn lift_stops_when_one_arm_leaves_home() -> peppygen::Result<()> {
     rig.advance(5).await?;
     assert!(rig.commanded > rig.position);
     rig.left[6] += 0.25;
-    rig.advance(5).await?;
+    rig.step_until("lift holding the measured position", |rig, _| {
+        rig.commanded == rig.position
+    })
+    .await?;
     let result = goal.get_result(BUDGET).await?.outcome;
     assert!(
         matches!(&result, move_lift::ResultOutcome::Failed(failure) if failure.kind == move_lift::FailureKind::PreconditionFailed),
