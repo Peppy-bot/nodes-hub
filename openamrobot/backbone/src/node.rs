@@ -39,7 +39,6 @@ use crate::follow::follow_tree;
 use crate::identity;
 use crate::startup;
 use crate::streams;
-use crate::upstream::UpstreamMode;
 
 use arm_control_core::coordinator::{self, ArmChannels};
 use arm_control_core::fleet::{FleetHold, HoldChange};
@@ -51,6 +50,7 @@ use arm_control_core::robot::{self, ARMS, LIMBS};
 use arm_control_core::streams::Leaders;
 use arm_control_core::transforms::JointTransforms;
 use arm_control_core::types::limb_names;
+use arm_control_core::upstream::{UnknownUpstreamMode, UpstreamMode};
 
 const MAX_RATE_HZ: u32 = 1_000;
 
@@ -101,7 +101,7 @@ pub enum NodeError {
     OtherDescription(#[from] OtherDescription),
 
     #[error(transparent)]
-    UpstreamMode(#[from] crate::upstream::UnknownUpstreamMode),
+    UpstreamMode(#[from] UnknownUpstreamMode),
 
     #[error("build the model of {arm}")]
     ArmModel {
@@ -298,7 +298,7 @@ impl Launch {
 
 pub async fn setup(params: Parameters, node_runner: Arc<NodeRunner>, fault: Fault) -> Result<()> {
     let launch = Launch::parse(&params)?;
-    launch.upstream_mode.admit_arm_writers(&node_runner)?;
+    arm_control_core::admit_arm_writers!(launch.upstream_mode, node_runner)?;
     let clock = peppygen::clock::init(&node_runner).await?;
     let tree_clock = control_core::node_clock!(node_runner, clock);
     let tree = Arc::new(

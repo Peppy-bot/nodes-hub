@@ -5,8 +5,6 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use control_core::geometry::{Pose, Stamped};
-use control_core::positive_finite::PositiveFinite;
 use control_core::receiving::{Tagged, receive, tagged};
 use control_core::robot_tree::Placer;
 use control_core::stream_window::StreamWindow;
@@ -21,12 +19,15 @@ use peppygen::{NodeRunner, ProducerRef, Turn, write_access};
 use peppylib::runtime::CancellationToken;
 use peppylib::write_access::EndpointWriter;
 use robot_description::{ArmId, PerArm};
-use srs_model::JointVec;
 use tokio::sync::watch;
 use tracing::{error, warn};
 
 use crate::motion::LimbWriter;
 use arm_control_core::robot::{ARMS, LIMBS};
+use arm_control_core::streams::input::{
+    PoseSetpoint, parse_gripper_command, parse_gripper_state, parse_joint_command,
+    parse_joint_state, place_pose_command,
+};
 use arm_control_core::streams::{ArmState, GovernorConfig, GripperCommand, GripperState};
 use arm_control_core::upstream::Upstream;
 
@@ -231,103 +232,6 @@ async fn next_linked<Raw>(
             return Ok(message);
         }
     }
-}
-
-fn parse_joint_state(
-    received: Instant,
-    timestamp: SystemTime,
-    positions: Vec<f64>,
-    velocities: Vec<f64>,
-) -> Result<ArmState, &'static str> {
-    let finite = positions
-        .iter()
-        .chain(velocities.iter())
-        .all(|v| v.is_finite());
-    let Ok(positions) = JointVec::try_from(positions) else {
-        return Err("a non-arm joint count");
-    };
-    let Ok(velocities) = JointVec::try_from(velocities) else {
-        return Err("a velocity count that does not match its joints");
-    };
-    if !finite {
-        return Err("non-finite values");
-    }
-    Ok(ArmState {
-        positions,
-        velocities,
-        timestamp,
-        received,
-    })
-}
-
-fn parse_joint_command(positions: Vec<f64>) -> Result<Upstream, &'static str> {
-    let finite = positions.iter().all(|v| v.is_finite());
-    let Ok(positions) = JointVec::try_from(positions) else {
-        return Err("a non-arm joint count");
-    };
-    if !finite {
-        return Err("non-finite values");
-    }
-    Ok(Upstream::Joints(positions))
-}
-
-struct PoseSetpoint {
-    frame: Option<String>,
-    timestamp: Option<SystemTime>,
-    position: [f64; 3],
-    orientation: [f64; 4],
-}
-
-async fn place_pose_command(
-    placer: Arc<Placer>,
-    setpoint: PoseSetpoint,
-) -> Result<Upstream, String> {
-    let stamped = Pose::parse(setpoint.position, setpoint.orientation)
-        .and_then(|pose| {
-            let frame = placer.frame_of(setpoint.frame.as_deref());
-            Stamped::parse(frame, setpoint.timestamp, pose)
-        })
-        .map_err(|e| format!("a pose no contract takes: {e}"))?;
-    let placed = placer
-        .place(&stamped)
-        .await
-        .map_err(|e| format!("a pose the robot's tree cannot place: {e}"))?;
-    Ok(Upstream::Pose(placed.value.into()))
-}
-
-fn parse_gripper_command(opening: f64, max_effort: f64) -> Result<GripperCommand, &'static str> {
-    if !opening.is_finite() || !max_effort.is_finite() {
-        return Err("non-finite values");
-    }
-    if max_effort < 0.0 {
-        return Err("a negative max_effort");
-    }
-    Ok(GripperCommand {
-        opening,
-        max_effort: PositiveFinite::parse(max_effort).ok(),
-    })
-}
-
-fn parse_gripper_state(
-    received: Instant,
-    timestamp: SystemTime,
-    opening: f64,
-    effort: f64,
-    max_effort: f64,
-) -> Result<GripperState, &'static str> {
-    if !opening.is_finite() || !effort.is_finite() || !max_effort.is_finite() {
-        return Err("non-finite values");
-    }
-    if max_effort < 0.0 {
-        return Err("a negative effort ceiling");
-    }
-    Ok(GripperState {
-        fraction: opening.clamp(0.0, 1.0),
-        effort,
-        max_effort,
-        timestamp,
-        received,
-    })
 }
 
 fn slot_arms() -> [ArmId; ARMS] {

@@ -39,7 +39,6 @@ use crate::follow::follow_tree;
 use crate::identity;
 use crate::startup;
 use crate::streams;
-use crate::upstream::UpstreamMode;
 use crate::workspace::Workspace;
 use crate::workspace_service;
 use arm_control_core::coordinator::{self, ArmChannels};
@@ -52,6 +51,7 @@ use arm_control_core::robot::{self, ARMS, LIMBS};
 use arm_control_core::streams::{LeaderActivity, Leaders};
 use arm_control_core::transforms::JointTransforms;
 use arm_control_core::types::limb_names;
+use arm_control_core::upstream::{UnknownUpstreamMode, UpstreamMode};
 
 /// The fastest the coordination loop is driven. It paces the same CAN FD arms
 /// as openarm_arm.
@@ -113,7 +113,7 @@ pub enum NodeError {
     OtherDescription(#[from] OtherDescription),
 
     #[error(transparent)]
-    UpstreamMode(#[from] crate::upstream::UnknownUpstreamMode),
+    UpstreamMode(#[from] UnknownUpstreamMode),
 
     #[error("build the model of {arm}")]
     ArmModel {
@@ -332,7 +332,7 @@ impl Launch {
 /// `fault`.
 pub async fn setup(params: Parameters, node_runner: Arc<NodeRunner>, fault: Fault) -> Result<()> {
     let launch = Launch::parse(&params)?;
-    launch.upstream_mode.admit_arm_writers(&node_runner)?;
+    arm_control_core::admit_arm_writers!(launch.upstream_mode, node_runner)?;
     // Every timestamp this node sends reads its instance's bound clock, so
     // setpoint consumers age samples on one timeline, and the node's behavior
     // times itself on the same clock's monotonic reading.

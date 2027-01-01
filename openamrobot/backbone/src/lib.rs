@@ -16,6 +16,5 @@ mod node;
 mod publish;
 mod startup;
 mod streams;
-mod upstream;
 
 pub use node::{NodeError, setup};
