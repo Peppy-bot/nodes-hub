@@ -3137,11 +3137,15 @@ RESTART_TICKS = -10 * TICKS_PER_S
 async def test_a_clock_that_steps_back_and_stands_there_ends_the_moves_in_flight():
     # The simulation restarts during a move of each limb, with the arm at
     # PUSHED and the jaws wide open, and stands at its start.
+    parameters = at_the_launchers_rate()
     async with (
-        started(at_the_launchers_rate(), clock="consumer") as h,
+        started(parameters, clock="consumer") as h,
         simulating(h) as simulation,
     ):
-        commands = (next_arm_setpoint, next_gripper_setpoint)
+        async def command_at(next_setpoint, stamp):
+            command = await asyncio.wait_for(next_setpoint(h), TIMEOUT_S)
+            assert command.timestamp == stamp
+            return command
 
         async def accepted_moves():
             arm = await move_arm_joints_fx.send_goal(
@@ -3152,15 +3156,14 @@ async def test_a_clock_that_steps_back_and_stands_there_ends_the_moves_in_flight
             return (move_arm_joints_fx, arm), (move_gripper_fx, gripper)
 
         moves = await accepted_moves()
-        for next_setpoint in commands:
-            await simulation.run_until(next_setpoint(h))
-        # Each step that the ticks reached has run once both limbs' commands
-        # of the newest tick are out.
-        for next_setpoint in commands:
-            while (
-                await asyncio.wait_for(next_setpoint(h), TIMEOUT_S)
-            ).timestamp != pytest.approx(simulation.now_s, abs=1e-6):
-                pass
+        # One tick reaches two control steps with the same publish time.
+        # Each step sends the gripper first, so reading the second arm
+        # command leaves the second gripper command queued across the reset.
+        await simulation.tick(2)
+        before_restart = simulation.now_s
+        await command_at(next_gripper_setpoint, before_restart)
+        await command_at(next_arm_setpoint, before_restart)
+        await command_at(next_arm_setpoint, before_restart)
 
         await simulation.tick(RESTART_TICKS)
         for action, goal in moves:
@@ -3174,11 +3177,13 @@ async def test_a_clock_that_steps_back_and_stands_there_ends_the_moves_in_flight
         simulation.positions, simulation.opening = PUSHED, 1.0
         await simulation.report()
         await accepted_moves()
-        arm, gripper = [await simulation.run_until(next_setpoint(h)) for next_setpoint in commands]
-        assert arm.positions == pytest.approx(PUSHED, abs=0.01)
-        # The gripper's moves open it to 0.5 before the restart, and close it
-        # to 0.5 since.
-        assert gripper.opening > 0.5
+        await simulation.frame()
+        await command_at(next_gripper_setpoint, before_restart)
+        arm = await command_at(next_arm_setpoint, simulation.now_s)
+        gripper = await command_at(next_gripper_setpoint, simulation.now_s)
+        assert arm.positions == pytest.approx(PUSHED)
+        step = parameters.max_gripper_rate_frac_s / parameters.control_rate_hz
+        assert gripper.opening == pytest.approx(simulation.opening - step)
 
 
 # The ticks a test sends while the simulation's clock stands still.
