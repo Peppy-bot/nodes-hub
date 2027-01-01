@@ -16,7 +16,7 @@ use peppygen::emitted_topics::{
 };
 use peppygen::{LinkedPublisher, NodeRunner, ProducerRef, write_access};
 use peppylib::{Payload, TopicPublisher};
-use robot_description::{ArmId, PerArm};
+use robot_description::{ArmId, PerArm, TransformsError};
 use srs_model::JointVec;
 use srs_model::nalgebra::Isometry3;
 use tracing::{error, warn};
@@ -48,9 +48,6 @@ type LimbStateBuild = fn(
     Vec<f64>,
 ) -> peppygen::Result<Payload>;
 
-type TransformsBuild =
-    fn(SystemTime, Vec<transforms::MessageTransformsItem>, SystemTime) -> peppygen::Result<Payload>;
-
 enum Outlet {
     Readers(TopicPublisher),
     Follower {
@@ -73,11 +70,102 @@ impl Outlet {
     }
 }
 
-struct Publisher<Build> {
+pub struct Slot {
     outlet: Outlet,
-    build: Build,
     what: String,
     error_log: Mutex<Throttle>,
+}
+
+impl Slot {
+    pub fn readers(what: &str, publisher: TopicPublisher) -> Self {
+        Self::new(what, Outlet::Readers(publisher))
+    }
+
+    pub fn follower(what: &str, device: Option<&ProducerRef>, publisher: LinkedPublisher) -> Self {
+        Self::new(
+            what,
+            Outlet::Follower {
+                device: device.cloned(),
+                publisher: Box::new(publisher),
+            },
+        )
+    }
+
+    fn new(what: &str, outlet: Outlet) -> Self {
+        Self {
+            outlet,
+            what: what.to_owned(),
+            error_log: Mutex::new(Throttle::new(LOG_WINDOW)),
+        }
+    }
+
+    fn log_throttled(&self, emit: impl FnOnce()) {
+        let mut error_log = self.error_log.lock().expect("no panic while logging");
+        if error_log.admit() {
+            emit();
+        }
+    }
+
+    // A built limb state supplies a timestamp for transforms even when its
+    // publication fails. Arm commands also use the result of publishing.
+    pub async fn publish(&self, message: peppygen::Result<Payload>) -> Option<bool> {
+        let msg = match message {
+            Ok(msg) => msg,
+            Err(e) => {
+                self.log_throttled(|| error!("{} build: {e}", self.what));
+                return None;
+            }
+        };
+        let sent = self.outlet.publish(msg).await;
+        if let Err(e) = &sent {
+            self.log_throttled(|| warn!("{} publish: {e}", self.what));
+        }
+        Some(sent.unwrap_or(false))
+    }
+
+    pub async fn publish_transforms(
+        &self,
+        tree: &RobotTree,
+        publisher: &TreePublisher,
+        message: Result<MovingMessage, TransformsError>,
+    ) -> bool {
+        let message = match message {
+            Ok(message) => message,
+            Err(e) => {
+                self.log_throttled(|| error!("{} build: {e}", self.what));
+                return false;
+            }
+        };
+        let taken = tree.take_moving(publisher, &message);
+        if let Err(e) = &taken {
+            self.log_throttled(|| error!("the robot's tree refused {}: {e}", self.what));
+        }
+        self.publish(payload(message)).await;
+        taken.is_ok()
+    }
+}
+
+fn payload(message: MovingMessage) -> peppygen::Result<Payload> {
+    let MovingMessage {
+        timestamp,
+        transforms: records,
+        start_timestamp,
+    } = message;
+    let records = records
+        .into_iter()
+        .map(|t| transforms::MessageTransformsItem {
+            frame: t.frame,
+            child_frame: t.child_frame,
+            position: t.position,
+            orientation: t.orientation,
+        })
+        .collect();
+    transforms::build_message(timestamp, records, start_timestamp)
+}
+
+struct Publisher<Build> {
+    slot: Slot,
+    build: Build,
 }
 
 impl<Build> Publisher<Build> {
@@ -87,7 +175,10 @@ impl<Build> Publisher<Build> {
         build: Build,
     ) -> peppygen::Result<Self> {
         let publisher = declare(what, declaring).await?;
-        Ok(Self::new(what, Outlet::Readers(publisher), build))
+        Ok(Self {
+            slot: Slot::readers(what, publisher),
+            build,
+        })
     }
 
     async fn to_follower(
@@ -96,20 +187,11 @@ impl<Build> Publisher<Build> {
         declaring: impl Future<Output = peppygen::Result<LinkedPublisher>>,
         build: Build,
     ) -> peppygen::Result<Self> {
-        let outlet = Outlet::Follower {
-            device: device.cloned(),
-            publisher: Box::new(declare(what, declaring).await?),
-        };
-        Ok(Self::new(what, outlet, build))
-    }
-
-    fn new(what: &str, outlet: Outlet, build: Build) -> Self {
-        Self {
-            outlet,
+        let publisher = declare(what, declaring).await?;
+        Ok(Self {
+            slot: Slot::follower(what, device, publisher),
             build,
-            what: what.to_owned(),
-            error_log: Mutex::new(Throttle::new(LOG_WINDOW)),
-        }
+        })
     }
 }
 
@@ -220,57 +302,21 @@ impl Publisher<LimbStateBuild> {
     }
 }
 
-impl Publisher<TransformsBuild> {
-    pub async fn send(&self, message: MovingMessage) {
-        let records = message
-            .transforms
-            .into_iter()
-            .map(|t| transforms::MessageTransformsItem {
-                frame: t.frame,
-                child_frame: t.child_frame,
-                position: t.position,
-                orientation: t.orientation,
-            })
-            .collect();
-        self.emit(message.timestamp, |timestamp| {
-            (self.build)(timestamp, records, message.start_timestamp)
-        })
-        .await;
-    }
-}
-
 struct Emitted {
     timestamp: SystemTime,
     published: bool,
 }
 
 impl<Build> Publisher<Build> {
-    fn log_throttled(&self, emit: impl FnOnce()) {
-        let mut error_log = self.error_log.lock().expect("no panic while logging");
-        if error_log.admit() {
-            emit();
-        }
-    }
-
     async fn emit(
         &self,
         timestamp: SystemTime,
         build: impl FnOnce(SystemTime) -> peppygen::Result<Payload>,
     ) -> Option<Emitted> {
-        let msg = match build(timestamp) {
-            Ok(msg) => msg,
-            Err(e) => {
-                self.log_throttled(|| error!("{} build: {e}", self.what));
-                return None;
-            }
-        };
-        let sent = self.outlet.publish(msg).await;
-        if let Err(e) = &sent {
-            self.log_throttled(|| warn!("{} publish: {e}", self.what));
-        }
+        let published = self.slot.publish(build(timestamp)).await?;
         Some(Emitted {
             timestamp,
-            published: sent.unwrap_or(false),
+            published,
         })
     }
 }
@@ -283,7 +329,7 @@ pub struct Publishers {
     arm_pose_states: PerArm<Publisher<PoseBuild>, ARMS>,
     status: Publisher<StatusBuild>,
     limb_states: Publisher<LimbStateBuild>,
-    transforms: Publisher<TransformsBuild>,
+    transforms: Slot,
     joint_transforms: JointTransforms,
     tree: Arc<RobotTree>,
     measured_by: TreePublisher,
@@ -391,12 +437,10 @@ impl Publishers {
                 limb_states::build_message as LimbStateBuild,
             )
             .await?,
-            transforms: Publisher::to_readers(
+            transforms: Slot::readers(
                 "transforms",
-                transforms::declare_publisher(runner),
-                transforms::build_message as TransformsBuild,
-            )
-            .await?,
+                declare("transforms", transforms::declare_publisher(runner)).await?,
+            ),
         })
     }
 }
@@ -458,22 +502,11 @@ impl ArmPort for Publishers {
             return;
         };
         let message =
-            match self
-                .joint_transforms
-                .message_at(timestamp, &snapshot.joints, &snapshot.openings)
-            {
-                Ok(message) => message,
-                Err(e) => {
-                    return self
-                        .transforms
-                        .log_throttled(|| error!("transforms build: {e}"));
-                }
-            };
-        if let Err(e) = self.tree.take_moving(&self.measured_by, &message) {
-            self.transforms
-                .log_throttled(|| error!("the robot's tree refused the transforms: {e}"));
-        }
-        self.transforms.send(message).await;
+            self.joint_transforms
+                .message_at(timestamp, &snapshot.joints, &snapshot.openings);
+        self.transforms
+            .publish_transforms(&self.tree, &self.measured_by, message)
+            .await;
     }
 }
 

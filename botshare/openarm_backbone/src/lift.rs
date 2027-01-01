@@ -1,9 +1,12 @@
 use std::collections::HashMap;
+use std::future::Future;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use control_core::{
-    node_clock::wire_from_ns, robot_tree::RobotTree, serving, stop_reason::stop_reason,
+    latched_log::LatchedLog, node_clock::wire_from_ns, robot_tree::RobotTree, serving,
+    stop_reason::stop_reason,
 };
 use frame_tree::Publisher;
 use lift_control_core::{End, FailureKind, LiftGoalFields, LiftModel, LiftState, Signal};
@@ -16,12 +19,13 @@ use peppygen::exposed_services::lift_state::describe_lift;
 use peppygen::{NodeRunner, Result, write_access};
 use robot_description::RobotDescription;
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::{self, sleep_until};
 use tracing::error;
 
 use crate::{
-    base::port::payload,
     clock,
     motion::{LiftStep, Motion},
+    publish::Slot,
 };
 
 pub const SLOT: &str = "lift";
@@ -136,6 +140,53 @@ pub struct Transforms {
     pub tree: Arc<RobotTree>,
 }
 
+// Only the subscription waits after a decode error. Control ticks and stops
+// can interrupt the wait without resetting its deadline.
+struct LiftReports {
+    retry_at: Option<time::Instant>,
+    errors: LatchedLog,
+}
+
+impl LiftReports {
+    fn new() -> Self {
+        Self {
+            retry_at: None,
+            errors: LatchedLog::error("lift joint_states receive"),
+        }
+    }
+
+    async fn next<M>(
+        &mut self,
+        read: impl Future<Output = Result<Option<M>>>,
+    ) -> ControlFlow<(), Option<M>> {
+        const RECEIVE_ERROR_BACKOFF: Duration = Duration::from_millis(100);
+        if let Some(at) = self.retry_at {
+            sleep_until(at).await;
+        }
+        match read.await {
+            Ok(Some(message)) => {
+                self.retry_at = None;
+                self.errors.success();
+                ControlFlow::Continue(Some(message))
+            }
+            Ok(None) => ControlFlow::Break(()),
+            Err(error) => {
+                self.errors.failure(error);
+                self.retry_at = Some(time::Instant::now() + RECEIVE_ERROR_BACKOFF);
+                ControlFlow::Continue(None)
+            }
+        }
+    }
+}
+
+async fn command_slot(runner: &NodeRunner) -> Result<Slot> {
+    Ok(Slot::follower(
+        "lift joint_setpoints",
+        Some(write_access::lift::bound_producer(runner)),
+        joint_setpoints::declare_publisher(runner).await?,
+    ))
+}
+
 pub async fn run(
     runner: Arc<NodeRunner>,
     motion: Motion,
@@ -147,9 +198,16 @@ pub async fn run(
     let link = runner.endpoint_writer(SLOT, device).await?;
     let mut turn = link.linked_turn();
     let mut states = joint_states::subscribe(&runner).await?;
-    let commands = joint_setpoints::declare_publisher(&runner).await?;
-    let reports = lift_states::declare_publisher(&runner).await?;
-    let transforms = transforms::declare_publisher(&runner).await?;
+    let mut feedback = LiftReports::new();
+    let commands = command_slot(&runner).await?;
+    let reports = Slot::readers(
+        "lift_states",
+        lift_states::declare_publisher(&runner).await?,
+    );
+    let transforms = Slot::readers(
+        "lift transforms",
+        transforms::declare_publisher(&runner).await?,
+    );
     let publisher = Publisher {
         core_node: runner.processor().bound_core_node().to_owned(),
         instance_id: runner.processor().bound_instance_id().to_owned(),
@@ -159,24 +217,22 @@ pub async fn run(
         .lift()
         .expect("validated lift")
         .expect("mobile arms have a lift");
-    let publish = async |state: LiftState| -> Result<()> {
+    let publish = async |state: LiftState| {
         let positions = HashMap::from([(lift.joint.as_str(), state.position)]);
-        let msg = frames
-            .description
-            .moving_message_at(&positions, state.timestamp, frames.started)
-            .map_err(|e| peppygen::Error::Node(Box::new(e)))?;
-        if let Err(e) = frames.tree.take_moving(&publisher, &msg) {
-            error!("lift transform: {e}");
-        }
-        transforms.publish(payload(msg)?).await?;
+        let message =
+            frames
+                .description
+                .moving_message_at(&positions, state.timestamp, frames.started);
+        transforms
+            .publish_transforms(&frames.tree, &publisher, message)
+            .await;
         reports
             .publish(lift_states::build_message(
                 state.timestamp,
                 state.position,
                 state.velocity,
-            )?)
-            .await?;
-        Ok(())
+            ))
+            .await;
     };
     let mut stops = motion.fleet.interruptions.subscribe();
     let mut ticks = motion.clock.clone();
@@ -215,8 +271,12 @@ pub async fn run(
             },
             () = motion.wait_for_reset(&mut ticks) => Signal::Run,
             _ = steps.next_step() => Signal::Run,
-            next = states.next() => {
-                let Some((_, report)) = next? else { return Ok(()) };
+            next = feedback.next(states.next()) => {
+                let report = match next {
+                    ControlFlow::Break(()) => return Ok(()),
+                    ControlFlow::Continue(None) => continue,
+                    ControlFlow::Continue(Some((_, report))) => report,
+                };
                 let Some(ns) = clock::now_ns() else { continue };
                 let state = LiftState {
                     position: report.positions[0],
@@ -224,7 +284,7 @@ pub async fn run(
                     timestamp: report.timestamp,
                 };
                 if turn.is_none() || link.linked_turn() != turn || !motion.observe(state, ns) { continue }
-                publish(state).await?;
+                publish(state).await;
                 continue;
             }
         };
@@ -241,23 +301,20 @@ pub async fn run(
             continue;
         };
         if let Some(report) = report {
-            publish(report).await?;
+            publish(report).await;
         }
         if let Some(command) = step.command
             && turn.is_some()
             && link.linked_turn() == turn
         {
             commands
-                .publish(
-                    device,
-                    joint_setpoints::build_message(
-                        wire_from_ns(ns),
-                        [command.position],
-                        [command.velocity],
-                        Vec::new(),
-                    )?,
-                )
-                .await?;
+                .publish(joint_setpoints::build_message(
+                    wire_from_ns(ns),
+                    [command.position],
+                    [command.velocity],
+                    Vec::new(),
+                ))
+                .await;
         }
         let stopped = step.end.is_some();
         if let (Some(reply), Some(end)) = (reply, step.end) {
@@ -270,5 +327,67 @@ pub async fn run(
                 vec![]
             });
         }
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/helpers/parameters.rs"]
+mod parameters;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_bad_lift_report_leaves_the_subscription_open_until_it_closes() {
+        use std::future::ready;
+        let mut feedback = LiftReports::new();
+        let error = peppygen::Error::Io(std::io::ErrorKind::InvalidData.into());
+        assert_eq!(
+            feedback.next::<u8>(ready(Err(error))).await,
+            ControlFlow::Continue(None)
+        );
+        assert!(feedback.retry_at.is_some());
+        assert_eq!(
+            feedback.next(ready(Ok(Some(1)))).await,
+            ControlFlow::Continue(Some(1))
+        );
+        assert!(feedback.retry_at.is_none());
+        assert_eq!(
+            feedback.next::<u8>(ready(Ok(None))).await,
+            ControlFlow::Break(())
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_command_refused_between_turns_leaves_the_next_turn_usable() -> Result<()> {
+        use peppygen::WriteAccess;
+        use peppygen::fixtures::harness::{Config, Harness};
+
+        let config = Config {
+            parameters: Some(parameters::simulation()),
+            ..Config::default()
+        };
+        let (harness, mocks) = Harness::start_with(config, |_, _| async { Ok(()) }).await?;
+        let runner = harness.node_runner();
+        let device = write_access::lift::bound_producer(runner);
+        let commands = command_slot(runner).await?;
+        let command =
+            || joint_setpoints::build_message(SystemTime::UNIX_EPOCH, [0.1], [0.0], vec![]);
+        assert_eq!(
+            commands.publish(Err(peppygen::Error::ClockNotReady)).await,
+            None
+        );
+        let lift = mocks.deps.lift;
+        assert!(write_access::lift::wait_linked(runner, device).await?);
+        lift.device.free().await;
+        assert!(write_access::lift::wait_unlinked(runner, device).await?);
+        assert_eq!(commands.publish(command()).await, Some(false));
+        lift.device
+            .link(&harness.node_producer_ref(), SLOT, WriteAccess::WhileLinked)
+            .await?;
+        assert!(write_access::lift::wait_linked(runner, device).await?);
+        assert_eq!(commands.publish(command()).await, Some(true));
+        harness.shutdown().await
     }
 }

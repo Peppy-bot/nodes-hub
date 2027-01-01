@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use crate::publish::Slot;
 use base_control_core::config::MotionLimits;
 use base_control_core::port::{
     BasePort, BaseState, Ending, GoalContext, Located, MoveContext, Outcome, WriterTurn,
@@ -8,17 +9,14 @@ use base_control_core::port::{
 use base_control_core::transforms::{ODOMETRY_FRAME, ROBOT_FRAME, position_and_orientation};
 use control_core::drive_link::FollowState;
 use control_core::robot_tree::RobotTree;
-use control_core::throttle::{LOG_WINDOW, Throttle};
 use frame_tree::{MovingMessage, Publisher as TreePublisher};
 use peppygen::emitted_topics::base::joint_setpoints;
 use peppygen::emitted_topics::base_state::base_states;
 use peppygen::emitted_topics::drive_link::drive_states;
 use peppygen::emitted_topics::transforms::transforms;
 use peppygen::exposed_actions::base_motion::{drive_base, move_base};
-use peppygen::{LinkedPublisher, NodeRunner, ProducerRef, Result, Turn, write_access};
-use peppylib::{Payload, TopicPublisher};
+use peppygen::{NodeRunner, Result, Turn, write_access};
 use robot_description::TransformsError;
-use tracing::{error, warn};
 
 use super::failure::member_kind;
 
@@ -93,56 +91,6 @@ impl MoveContext for Move {
     }
 }
 
-enum Publisher {
-    Readers(TopicPublisher),
-    Wheels {
-        device: ProducerRef,
-        publisher: Box<LinkedPublisher>,
-    },
-}
-
-impl Publisher {
-    async fn publish(&self, message: Payload) -> Result<()> {
-        match self {
-            Self::Readers(publisher) => publisher.publish(message).await,
-            Self::Wheels { device, publisher } => publisher.publish(device, message).await,
-        }
-    }
-}
-
-struct Slot {
-    publisher: Publisher,
-    what: &'static str,
-    error_log: Throttle,
-}
-
-impl Slot {
-    fn new(what: &'static str, publisher: Publisher) -> Self {
-        Self {
-            publisher,
-            what,
-            error_log: Throttle::new(LOG_WINDOW),
-        }
-    }
-
-    fn log_throttled(&mut self, emit: impl FnOnce()) {
-        if self.error_log.admit() {
-            emit();
-        }
-    }
-
-    async fn publish(&mut self, message: Result<Payload>) {
-        let what = self.what;
-        let message = match message {
-            Ok(message) => message,
-            Err(e) => return self.log_throttled(|| error!("{what} build: {e}")),
-        };
-        if let Err(e) = self.publisher.publish(message).await {
-            self.log_throttled(|| warn!("{what} publish: {e}"));
-        }
-    }
-}
-
 pub struct Publishers {
     wheels: Slot,
     base_states: Slot,
@@ -160,19 +108,21 @@ impl Publishers {
         motion: crate::motion::Motion,
     ) -> Result<Self> {
         let processor = runner.processor();
-        let to_readers = |what, publisher| Slot::new(what, Publisher::Readers(publisher));
-        let wheels = Publisher::Wheels {
-            device: write_access::base::bound_producer(runner).clone(),
-            publisher: Box::new(joint_setpoints::declare_publisher(runner).await?),
-        };
         Ok(Self {
-            wheels: Slot::new("wheel joint_setpoints", wheels),
-            base_states: to_readers("base_states", base_states::declare_publisher(runner).await?),
-            drive_states: to_readers(
+            wheels: Slot::follower(
+                "wheel joint_setpoints",
+                Some(write_access::base::bound_producer(runner)),
+                joint_setpoints::declare_publisher(runner).await?,
+            ),
+            base_states: Slot::readers(
+                "base_states",
+                base_states::declare_publisher(runner).await?,
+            ),
+            drive_states: Slot::readers(
                 "drive_states",
                 drive_states::declare_publisher(runner).await?,
             ),
-            transforms: to_readers("transforms", transforms::declare_publisher(runner).await?),
+            transforms: Slot::readers("transforms", transforms::declare_publisher(runner).await?),
             tree,
             motion,
             measured_by: TreePublisher {
@@ -181,24 +131,6 @@ impl Publishers {
             },
         })
     }
-}
-
-pub(crate) fn payload(message: MovingMessage) -> peppygen::Result<Payload> {
-    let MovingMessage {
-        timestamp,
-        transforms: records,
-        start_timestamp,
-    } = message;
-    let records = records
-        .into_iter()
-        .map(|t| transforms::MessageTransformsItem {
-            frame: t.frame,
-            child_frame: t.child_frame,
-            position: t.position,
-            orientation: t.orientation,
-        })
-        .collect();
-    transforms::build_message(timestamp, records, start_timestamp)
 }
 
 macro_rules! state_message {
@@ -251,21 +183,9 @@ impl BasePort for Publishers {
         &mut self,
         message: std::result::Result<MovingMessage, TransformsError>,
     ) -> bool {
-        let message = match message {
-            Ok(message) => message,
-            Err(e) => {
-                self.transforms
-                    .log_throttled(|| error!("transforms build: {e}"));
-                return false;
-            }
-        };
-        let taken = self.tree.take_moving(&self.measured_by, &message);
-        if let Err(e) = &taken {
-            self.transforms
-                .log_throttled(|| error!("the robot's tree refused the transforms: {e}"));
-        }
-        self.transforms.publish(payload(message)).await;
-        taken.is_ok()
+        self.transforms
+            .publish_transforms(&self.tree, &self.measured_by, message)
+            .await
     }
 
     async fn base_states(&mut self, state: BaseState) {
