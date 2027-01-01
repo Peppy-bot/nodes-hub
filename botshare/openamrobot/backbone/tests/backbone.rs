@@ -14,7 +14,9 @@ use peppygen::fixtures::exposed_actions::{
     lift_motion::move_lift,
     limb_motion::{move_arm_joints, move_gripper},
 };
-use peppygen::fixtures::exposed_services::{lift_state::describe_lift, robot_stop::stop};
+use peppygen::fixtures::exposed_services::{
+    lift_state::describe_lift, limb_motion::check_arm_move, robot_stop::stop,
+};
 use peppygen::{DEFAULT_FEEDBACK_BOUND, WriteAccess};
 use tokio::time::timeout;
 
@@ -84,9 +86,8 @@ impl Rig {
         timeout(BUDGET, async {
             loop {
                 let drive = self.step().await?;
-                let at = self.now();
-                let left = command_at!(self.left_arm.joint_setpoints, at);
-                let right = command_at!(self.right_arm.joint_setpoints, at);
+                let left = self.left_command.as_ref().expect("live left arm");
+                let right = self.right_command.as_ref().expect("live right arm");
                 if moved(
                     left.positions[6] - self.left[6],
                     right.positions[6] - self.right[6],
@@ -593,6 +594,20 @@ async fn fleet_halt_cancels_the_lift_and_refuses_a_new_move() -> peppygen::Resul
         rig.move_lift(0.2).await?.refusal.unwrap().kind,
         move_lift::FailureKind::Halted
     );
+
+    rig.report_lift(0.015).await?;
+    let request = arm("left_arm", rig.left);
+    let goal =
+        move_arm_joints::send_goal(&rig.harness, &request, DEFAULT_FEEDBACK_BOUND, BUDGET).await?;
+    let refusal = goal.refusal.expect("halted arm");
+    assert_eq!(refusal.kind, move_arm_joints::FailureKind::Halted);
+    assert!(refusal.message.contains("operator"));
+    let error = check_arm_move::poll(&rig.harness, &Rig::arm_probe(), BUDGET)
+        .await
+        .expect_err("halted plan check");
+    let failure = check_arm_move::Failure::of(&error).expect("arm refusal");
+    assert_eq!(failure.kind, check_arm_move::FailureKind::Halted);
+    assert_eq!(failure.message, refusal.message);
     rig.harness.shutdown().await
 }
 
@@ -740,7 +755,7 @@ async fn a_held_arm_command_counts_until_the_window_ends_without_replaying() -> 
     // Four 10 ms steps have passed. The stream still owns the arm at 250 ms.
     rig.advance(21).await?;
     assert_eq!(
-        command_at!(rig.left_arm.joint_setpoints, rig.now()).positions,
+        rig.left_command.as_ref().expect("live left arm").positions,
         rig.left
     );
     let goal = arm("left_arm", rig.left);
@@ -776,7 +791,7 @@ async fn cancelling_between_ticks_holds_the_arm_despite_a_setpoint_during_its_mo
     );
     rig.advance(5).await?;
     assert_eq!(
-        command_at!(rig.left_arm.joint_setpoints, rig.now()).positions,
+        rig.left_command.as_ref().expect("live left arm").positions,
         rig.left
     );
     rig.harness.shutdown().await
@@ -898,10 +913,12 @@ async fn assert_mount_failure(
 async fn arm_motion_fails_when_only_the_lift_falls_silent() -> peppygen::Result<()> {
     let mut rig = Rig::start(0.1).await?;
     let goal = rig.start_arm_move().await?;
-    // Only the lift falls silent, past its 0.5 s reporting window.
-    for _ in 0..55 {
+    // The lift stays fresh through 500 ms. The next tick blocks arm output.
+    rig.report_lift(0.).await?;
+    for _ in 0..50 {
         rig.step_without_lift().await?;
     }
+    rig.tick_with_limbs().await?;
     assert_mount_failure(
         goal,
         move_arm_joints::FailureKind::ResourceUnavailable,
@@ -917,10 +934,8 @@ async fn arm_motion_fails_when_the_lift_starts_moving() -> peppygen::Result<()> 
     let grip = rig.move_gripper(&open_left_gripper()).await?;
     let goal = rig.start_arm_move().await?;
     assert!(command_at!(rig.left_gripper.gripper_setpoints, rig.now()).opening > 0.25);
-    for _ in 0..5 {
-        rig.report_lift(0.015).await?;
-        rig.step_without_lift().await?;
-    }
+    rig.report_lift(0.015).await?;
+    rig.tick_with_limbs().await?;
     let result = grip.get_result(BUDGET).await?.outcome;
     assert!(
         matches!(&result, move_gripper::ResultOutcome::Failed(failure)
@@ -937,9 +952,11 @@ async fn arm_motion_fails_when_the_wheels_start_turning() -> peppygen::Result<()
     let goal = rig.start_arm_move().await?;
     for _ in 0..10 {
         rig.wheel_angle += 0.01;
-        rig.step().await?;
+        rig.report_lift(0.).await?;
+        rig.tick_with_limbs().await?;
     }
-    assert_eq!(rig.step().await?.mode, "moving");
+    rig.report_lift(0.).await?;
+    assert_eq!(rig.tick_with_limbs().await?.mode, "moving");
     assert_mount_failure(goal, move_arm_joints::FailureKind::AttemptFailed, "base").await?;
     rig.harness.shutdown().await
 }

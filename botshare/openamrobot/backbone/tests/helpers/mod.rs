@@ -106,8 +106,10 @@ pub struct Rig {
     pub wheel_angle: f64,
     pub lift: lift::Mock,
     pub commanded: f64,
-    pub left_arm: left_arm::Mock,
-    pub right_arm: right_arm::Mock,
+    left_arm: left_arm::Mock,
+    right_arm: right_arm::Mock,
+    pub left_command: Option<left_arm::joint_setpoints::Message>,
+    pub right_command: Option<right_arm::joint_setpoints::Message>,
     pub left_gripper: left_gripper::Mock,
     right_gripper: right_gripper::Mock,
     arrivals: Arrivals,
@@ -178,6 +180,8 @@ impl Rig {
             commanded: position,
             left_arm,
             right_arm,
+            left_command: None,
+            right_command: None,
             left_gripper,
             right_gripper,
             arrivals,
@@ -243,10 +247,8 @@ impl Rig {
         Ok(())
     }
 
-    // The check takes no move slot. It reports a writer streaming either
-    // the base or the left arm while the simulation clock stands still.
-    pub async fn await_leader_stream(&self) -> peppygen::Result<()> {
-        let probe = check_arm_move::RequestData {
+    pub fn arm_probe() -> check_arm_move::RequestData {
+        check_arm_move::RequestData {
             arm_name: "left_arm".into(),
             target: CheckArmMoveTarget {
                 frame: None,
@@ -255,7 +257,13 @@ impl Rig {
                 orientation: None,
             },
             duration_s: 0.,
-        };
+        }
+    }
+
+    // The check takes no move slot. It reports a writer streaming either
+    // the base or the left arm while the simulation clock stands still.
+    pub async fn await_leader_stream(&self) -> peppygen::Result<()> {
+        let probe = Self::arm_probe();
         timeout(BUDGET, async {
             loop {
                 let Err(error) = check_arm_move::poll(&self.harness, &probe, BUDGET).await else {
@@ -321,8 +329,8 @@ impl Rig {
     }
 
     pub async fn step(&mut self) -> peppygen::Result<drive_states::Message> {
-        self.limbs().await?;
-        self.step_without_limbs().await
+        self.report_lift(0.).await?;
+        self.step_without_lift().await
     }
 
     pub async fn step_without_limbs(&mut self) -> peppygen::Result<drive_states::Message> {
@@ -331,11 +339,27 @@ impl Rig {
     }
 
     pub async fn step_without_lift(&mut self) -> peppygen::Result<drive_states::Message> {
+        let state = self.tick_with_limbs().await?;
+        // The coordinator reads both arms and grippers before it commands the
+        // live arms. A follower replaying old measurements can go silent.
+        if !matches!(self.replay, Some((Limb::LeftArm, _))) {
+            self.left_command = Some(command_at!(self.left_arm.joint_setpoints, self.now()));
+        }
+        if !matches!(self.replay, Some((Limb::RightArm, _))) {
+            self.right_command = Some(command_at!(self.right_arm.joint_setpoints, self.now()));
+        }
+        Ok(state)
+    }
+
+    // Startup and mount faults can silence both arm command streams.
+    pub async fn tick_with_limbs(&mut self) -> peppygen::Result<drive_states::Message> {
         self.limbs().await?;
         self.tick().await
     }
 
     async fn tick(&mut self) -> peppygen::Result<drive_states::Message> {
+        self.left_command = None;
+        self.right_command = None;
         self.now_ns += STEP_NS;
         let timestamp = self.now();
         self.base
@@ -376,6 +400,24 @@ impl Rig {
     }
 
     pub async fn ready(&mut self) -> peppygen::Result<drive_states::Message> {
+        // The coordinator starts its periodic clock after all four limbs
+        // report. Keep ticking until it sends its first setpoint.
+        timeout(BUDGET, async {
+            loop {
+                self.report_lift(0.).await?;
+                self.tick_with_limbs().await?;
+                tokio::select! {
+                    biased;
+                    command = self.right_arm.joint_setpoints.next() => {
+                        command?.expect("right arm subscription");
+                        return peppygen::Result::Ok(());
+                    }
+                    () = std::future::ready(()) => {}
+                }
+            }
+        })
+        .await
+        .expect("arm coordinator startup")?;
         // Start drive requests on a 20 Hz wheel boundary.
         self.step_until(
             "all limbs contained and the base following",

@@ -364,8 +364,15 @@ impl Motion {
             .is_ok_and(|p| p.within)
     }
 
+    fn confirm_arm(&self, runner: &NodeRunner) -> Result<(), ArmFailure> {
+        if let Some(f) = self.fleet.confirm(runner).refusal() {
+            return Err(ArmFailure::new(f.kind.into(), f.message));
+        }
+        Ok(())
+    }
+
     pub fn check_arm(&self, runner: &NodeRunner) -> Result<(), ArmFailure> {
-        self.fleet.confirm(runner);
+        self.confirm_arm(runner)?;
         self.arm_ready(&lock_ignoring_poison(&self.state), false)
     }
 
@@ -415,7 +422,7 @@ impl Motion {
     where
         Member<K>: From<ArmKind>,
     {
-        self.fleet.confirm(runner);
+        self.confirm_arm(runner).map_err(refusal)?;
         let epoch = {
             let mut s = lock_ignoring_poison(&self.state);
             self.arm_ready(&s, true).map_err(refusal)?;
