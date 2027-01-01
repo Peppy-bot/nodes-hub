@@ -308,7 +308,7 @@ impl Motion {
     fn update_drive_hold(&self, s: &mut State) {
         let result = match clock::now_ns() {
             Some(ns) if s.resets == self.clock.steps_back() => {
-                s.drive(self.clock.monotonic(), ns, self.fleet.base.driving())
+                s.drive(self.clock.monotonic(), ns, self.fleet.base.driving_at(ns))
             }
             _ => Err(BaseFailure::new(
                 BaseKind::ResourceUnavailable,
@@ -505,7 +505,7 @@ impl Motion {
             return false;
         }
         // A second measurement can arrive before the next control tick.
-        if self.fleet.base.driving() && !s.lift.holding(ns) {
+        if self.fleet.base.driving_at(ns) && !s.lift.holding(ns) {
             self.update_drive_hold(&mut s);
         }
         true

@@ -21,6 +21,10 @@ use peppygen::fixtures::exposed_services::{
 use peppygen::{DEFAULT_FEEDBACK_BOUND, WriteAccess};
 use tokio::time::timeout;
 
+// Five 100 Hz reports span one 20 Hz wheel command.
+const WHEEL_STEP: usize = 5;
+const WRIST_VIBRATION_RAD_S: f64 = 0.0266;
+
 fn target(joint_position: f64) -> move_lift::GoalRequestData {
     move_lift::GoalRequestData {
         joint_position,
@@ -147,6 +151,19 @@ impl Rig {
         assert!(goal.accepted, "{:?}", goal.refusal);
         self.wait_for_wrist_motion(|left, _| left > 0.).await?;
         Ok(goal)
+    }
+
+    async fn navigator(
+        &self,
+    ) -> peppygen::Result<(peppylib::testing::MockWriter, drive_setpoints::Publisher)> {
+        let writer = self
+            .harness
+            .devices
+            .drive_link
+            .writer_as("navigator", WriteAccess::WhileLinked)
+            .await?;
+        let publisher = drive_setpoints::Publisher::declare(&writer).await?;
+        Ok((writer, publisher))
     }
 
     fn forward(&self, motion_epoch: u64) -> drive_setpoints::Message {
@@ -427,8 +444,6 @@ async fn driving_tolerates_vibration_but_stops_on_lift_drift() -> peppygen::Resu
     let mut rig = Rig::start(0.1).await?;
     let goal = rig.drive().await?;
     assert!(goal.accepted, "{:?}", goal.refusal);
-    // Five 100 Hz reports span one 20 Hz wheel command.
-    const WHEEL_STEP: usize = 5;
     // The same server queues the accepted goal before answering another request.
     assert_eq!(
         rig.drive().await?.refusal.unwrap().kind,
@@ -443,7 +458,7 @@ async fn driving_tolerates_vibration_but_stops_on_lift_drift() -> peppygen::Resu
     );
 
     // Waldo reports a brief carriage and wrist vibration as the wheels accelerate.
-    rig.left_velocity = 0.0266;
+    rig.left_velocity = WRIST_VIBRATION_RAD_S;
     rig.position += 0.000108;
     rig.report_lift(0.011856).await?;
     for _ in 0..WHEEL_STEP {
@@ -547,6 +562,86 @@ async fn late_drive_writer_blocks_arm_and_lift_moves_until_its_turn_ends() -> pe
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_a_navigator_that_drove_keeps_the_base_through_wrist_vibration_at_rest()
+-> peppygen::Result<()> {
+    let mut rig = Rig::start(0.).await?;
+    let (writer, publisher) = rig.navigator().await?;
+    let motion_epoch = rig.advance(WHEEL_STEP).await?.motion_epoch;
+    let zero = drive_setpoints::Message {
+        frame: None,
+        timestamp: None,
+        linear_velocity: [0.; 3],
+        angular_velocity: [0.; 3],
+        motion_epoch,
+    };
+    let start = rig.now();
+    publisher
+        .publish(&drive_setpoints::Message {
+            timestamp: Some(start),
+            angular_velocity: [0., 0., 0.3],
+            ..zero.clone()
+        })
+        .await?;
+    rig.await_leader_stream().await?;
+    rig.advance(WHEEL_STEP).await?;
+    let [left, right] = command_at!(rig.base.joint_setpoints, rig.now()).velocities;
+    assert!(left * right < 0.);
+
+    // Keep the clock still until the zero reaches the node. Its wheel command
+    // must precede the expiry of the turn setpoint.
+    let mut arrivals = peppygen::consumed_topics::drive_link::drive_setpoints::subscribe(
+        rig.harness.node_runner(),
+    )
+    .await?;
+    let expires = start + Duration::from_nanos(drive_link::WINDOW_NS as u64);
+    publisher.publish(&zero).await?;
+    let (_, delivered) = timeout(BUDGET, arrivals.next())
+        .await
+        .expect("zero delivery")?
+        .expect("drive setpoint");
+    assert_eq!(delivered.angular_velocity, zero.angular_velocity);
+    drop(arrivals);
+    loop {
+        let state = rig.advance(WHEEL_STEP).await?;
+        assert!(rig.now() < expires);
+        if command_at!(rig.base.joint_setpoints, rig.now()).velocities == [0.; 2] {
+            assert_eq!(state.mode, "standing");
+            break;
+        }
+    }
+    rig.left_velocity = WRIST_VIBRATION_RAD_S;
+    for _ in 0..WHEEL_STEP {
+        let state = rig.step().await?;
+        assert!(state.parts_within_footprint);
+        assert_eq!(state.follow_state, "following");
+    }
+    rig.assert_arm_refusal(move_arm_joints::FailureKind::LeaderStreaming, "base")
+        .await?;
+    assert_eq!(
+        rig.move_lift(0.2).await?.refusal.unwrap().kind,
+        move_lift::FailureKind::LeaderStreaming
+    );
+    writer.stop().await?;
+    assert_eq!(rig.advance(WHEEL_STEP).await?.follow_state, "follower_goal");
+    assert_eq!(
+        rig.drive().await?.refusal.unwrap().kind,
+        drive_base::FailureKind::PreconditionFailed
+    );
+    let (_next, publisher) = rig.navigator().await?;
+    publisher.publish(&zero).await?;
+    rig.await_leader_stream().await?;
+    for _ in 0..WHEEL_STEP {
+        assert_eq!(rig.step().await?.follow_state, "follower_goal");
+    }
+    rig.left_velocity = 0.;
+    rig.step_until("settled wrist", |_, state| {
+        state.follow_state == "following"
+    })
+    .await?;
+    rig.harness.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn both_arms_and_a_gripper_move_together_and_share_one_stop() -> peppygen::Result<()> {
     let mut rig = Rig::start(0.).await?;
     let left = arm("left_arm", rig.left);
@@ -620,13 +715,7 @@ async fn one_stop_holds_the_drive_writer_and_arm_in_either_order() -> peppygen::
     }
     for order in [Order::Arm, Order::Drive, Order::StopBeforeMotion] {
         let mut rig = Rig::start(0.).await?;
-        let writer = rig
-            .harness
-            .devices
-            .drive_link
-            .writer_as("navigator", WriteAccess::WhileLinked)
-            .await?;
-        let publisher = drive_setpoints::Publisher::declare(&writer).await?;
+        let (_writer, publisher) = rig.navigator().await?;
         let epoch = rig.advance(5).await?.motion_epoch;
         let request = arm("left_arm", rig.left);
         if matches!(order, Order::Drive) {
