@@ -1,9 +1,8 @@
-# botshare_backbone
+# botshare_mobile_base_backbone
 
-The robot's backbone of a differential mobile base alone: a base on two driven
-wheels, left and right. One node sits between whatever drives the base (its
-writer on drive_link, or a client of base_motion) and the wheels, and every
-velocity that reaches the wheels has passed through base_state's limiter at
+The Botshare Mobile Platform has two driven wheels. The backbone connects its
+driver (a writer on drive_link or a client of base_motion) to the wheels. Every
+velocity that reaches the wheels passes through base_state's limiter at
 describe_base's limits. The node opens no device: it is the writer of its
 `base` link, whatever implements joint_link for the wheels, an endpoint of the
 simulation's `bases` slot in simulation, and the launcher decides what it links
@@ -465,7 +464,7 @@ initializer. `fleet` is the daemon's robot_leases target, whose `changes` and
 
 ```sh
 # Build into the node stack:
-peppy node add /path/to/nodes-hub/botshare/backbone -sb
+peppy node add /path/to/nodes-hub/botshare/mobile_base/backbone -sb
 
 # A base over MCP in a simulation:
 peppy stack launch botshare_simulation --with robot_control

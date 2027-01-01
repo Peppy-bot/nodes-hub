@@ -1,7 +1,7 @@
-# botshare_openarm_backbone
+# openamrobot_backbone
 
 One instance controls the wheels, lift, arms and grippers of
-`botshare_openarm_v2`. It checks the model name and description digest
+OpenAMRobot 2.0 (`openamrobot_v2`). It checks the model name and description digest
 from the robot initializer and waits for readiness and the fleet listing.
 The robot reports state without a controller.
 

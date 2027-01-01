@@ -1,0 +1,14 @@
+Bootstrap: docker
+From: ghcr.io/peppy-bot/rust-cargo-base:latest
+
+%files
+    . /opt/botshare_mobile_base_backbone
+
+%post
+    set -eux
+    cd /opt/botshare_mobile_base_backbone
+    cargo build --release
+
+%runscript
+    cd /opt/botshare_mobile_base_backbone
+    exec ./target/release/botshare_mobile_base_backbone "$@"

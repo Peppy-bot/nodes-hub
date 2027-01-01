@@ -6,14 +6,9 @@
         path: "base_navigator/peppy.json5"
       }
     },
-    botshare_backbone: {
+    botshare_mobile_base_backbone: {
       v1: {
-        path: "botshare/backbone/peppy.json5"
-      }
-    },
-    botshare_openarm_backbone: {
-      v1: {
-        path: "botshare/openarm_backbone/peppy.json5"
+        path: "botshare/mobile_base/backbone/peppy.json5"
       }
     },
     camera_geometry_check: {
@@ -74,6 +69,11 @@
     my_rust_robot_brain: {
       v1: {
         path: "example_robot/my_robot_brain/my_rust_robot_brain/peppy.json5"
+      }
+    },
+    openamrobot_backbone: {
+      v1: {
+        path: "openamrobot/backbone/peppy.json5"
       }
     },
     openarm_arm: {

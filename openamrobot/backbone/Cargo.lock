@@ -140,7 +140,7 @@ dependencies = [
 [[package]]
 name = "arm_control_core"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#f2bd544fad1269e6cec5c9321be82a75b1ea32be"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#c13d5175a6e644dd180d6197a362f4b2f458c05c"
 dependencies = [
  "control_core",
  "frame_tree",
@@ -265,7 +265,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 [[package]]
 name = "base_control_core"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#f2bd544fad1269e6cec5c9321be82a75b1ea32be"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#c13d5175a6e644dd180d6197a362f4b2f458c05c"
 dependencies = [
  "control_core",
  "frame_tree",
@@ -366,28 +366,6 @@ name = "borrow-or-share"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dc0b364ead1874514c8c2855ab558056ebfeb775653e7ae45ff72f28f8f3166c"
-
-[[package]]
-name = "botshare_openarm_backbone"
-version = "0.1.0"
-dependencies = [
- "arm_control_core",
- "base_control_core",
- "control_core",
- "frame_tree",
- "getrandom 0.4.3",
- "lift_control_core",
- "peppygen",
- "peppylib",
- "robot_description",
- "self_collision_model",
- "srs_model",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
 
 [[package]]
 name = "bs58"
@@ -510,7 +488,7 @@ dependencies = [
 [[package]]
 name = "chain_kinematics"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#f2bd544fad1269e6cec5c9321be82a75b1ea32be"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#c13d5175a6e644dd180d6197a362f4b2f458c05c"
 dependencies = [
  "nalgebra",
  "thiserror 2.0.21",
@@ -602,7 +580,7 @@ dependencies = [
 [[package]]
 name = "collision_geometry"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#f2bd544fad1269e6cec5c9321be82a75b1ea32be"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#c13d5175a6e644dd180d6197a362f4b2f458c05c"
 dependencies = [
  "chain_kinematics",
  "nalgebra",
@@ -663,7 +641,7 @@ dependencies = [
 [[package]]
 name = "control_core"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#f2bd544fad1269e6cec5c9321be82a75b1ea32be"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#c13d5175a6e644dd180d6197a362f4b2f458c05c"
 dependencies = [
  "frame_tree",
  "nalgebra",
@@ -1178,7 +1156,7 @@ dependencies = [
 [[package]]
 name = "frame_tree"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#f2bd544fad1269e6cec5c9321be82a75b1ea32be"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#c13d5175a6e644dd180d6197a362f4b2f458c05c"
 dependencies = [
  "nalgebra",
  "thiserror 2.0.21",
@@ -2657,7 +2635,7 @@ dependencies = [
 [[package]]
 name = "lift_control_core"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#f2bd544fad1269e6cec5c9321be82a75b1ea32be"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#c13d5175a6e644dd180d6197a362f4b2f458c05c"
 dependencies = [
  "control_core",
  "robot_description",
@@ -2990,6 +2968,28 @@ name = "once_cell_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
+
+[[package]]
+name = "openamrobot_backbone"
+version = "0.1.0"
+dependencies = [
+ "arm_control_core",
+ "base_control_core",
+ "control_core",
+ "frame_tree",
+ "getrandom 0.4.3",
+ "lift_control_core",
+ "peppygen",
+ "peppylib",
+ "robot_description",
+ "self_collision_model",
+ "srs_model",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
 
 [[package]]
 name = "openssl-probe"
@@ -3736,7 +3736,7 @@ dependencies = [
 [[package]]
 name = "robot_description"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#f2bd544fad1269e6cec5c9321be82a75b1ea32be"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#c13d5175a6e644dd180d6197a362f4b2f458c05c"
 dependencies = [
  "chain_kinematics",
  "frame_tree",
@@ -4031,7 +4031,7 @@ dependencies = [
 [[package]]
 name = "self_collision_model"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#f2bd544fad1269e6cec5c9321be82a75b1ea32be"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#c13d5175a6e644dd180d6197a362f4b2f458c05c"
 dependencies = [
  "chain_kinematics",
  "collision_geometry",
@@ -4367,7 +4367,7 @@ dependencies = [
 [[package]]
 name = "srs_model"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#f2bd544fad1269e6cec5c9321be82a75b1ea32be"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#c13d5175a6e644dd180d6197a362f4b2f458c05c"
 dependencies = [
  "chain_kinematics",
  "nalgebra",

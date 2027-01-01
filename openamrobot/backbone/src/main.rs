@@ -9,7 +9,7 @@ fn main() -> peppygen::Result<()> {
     let fault = Fault::default();
     let raised = fault.clone();
     peppygen::NodeBuilder::new()
-        .run(move |params, runner| botshare_openarm_backbone::setup(params, runner, raised))?;
+        .run(move |params, runner| openamrobot_backbone::setup(params, runner, raised))?;
     fault
         .take()
         .map_or(Ok(()), |reason| Err(peppygen::Error::Node(reason)))

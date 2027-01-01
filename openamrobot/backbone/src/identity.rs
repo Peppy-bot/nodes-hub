@@ -48,7 +48,7 @@ async fn ask(runner: &NodeRunner) -> peppygen::Result<Answer> {
 }
 
 fn driven_by(answer: Answer) -> Result<Driven<ARM_DOF, ARMS>, NodeError> {
-    const MODELS: DrivenModels<(), 1> = DrivenModels::new([("botshare_openarm_v2", ())]);
+    const MODELS: DrivenModels<(), 1> = DrivenModels::new([("openamrobot_v2", ())]);
     let (model, ()) = MODELS
         .model(&answer.model)
         .map_err(|e| NodeError::Model(e.into()))?;

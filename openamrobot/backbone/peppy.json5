@@ -1,10 +1,10 @@
 {
   peppy_schema: "node/v1",
   manifest: {
-    name: "botshare_openarm_backbone",
+    name: "openamrobot_backbone",
     tag: "v1",
     description: [
-      "Controls the wheels, lift, arms and grippers of botshare_openarm_v2. One robot_stop call stops planned motion and brings the base to rest. The backbone publishes measured transforms and accepts controllers while running.",
+      "Controls the wheels, lift, arms and grippers of OpenAMRobot 2.0 (openamrobot_v2). One robot_stop call stops planned motion and brings the base to rest. The backbone publishes measured transforms and accepts controllers while running.",
       "The arms and grippers work together while the base and lift stand still. To drive, keep both arms and grippers within the base footprint. To move the lift, settle both arms at home first.",
     ],
     implements: [

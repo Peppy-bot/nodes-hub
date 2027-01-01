@@ -138,7 +138,7 @@ pub enum NodeError {
     Footprint(#[from] control_core::footprint::FootprintError),
     #[error(transparent)]
     Lift(#[from] robot_description::LiftError),
-    #[error("select botshare_openarm_v2 with a lift")]
+    #[error("select openamrobot_v2 with a lift")]
     MissingLift,
     #[error(transparent)]
     LiftModel(#[from] lift_control_core::LiftModelError),

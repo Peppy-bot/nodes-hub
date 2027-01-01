@@ -19,7 +19,7 @@ use tokio::time::timeout;
 
 mod parameters;
 
-pub const MODEL: &str = "botshare_openarm_v2";
+pub const MODEL: &str = "openamrobot_v2";
 pub const BUDGET: Duration = Duration::from_secs(30);
 const STEP_NS: u64 = 10_000_000;
 const ROBOT: &str = "alpha";
@@ -34,7 +34,7 @@ pub async fn boot(model: &str) -> peppygen::Result<(Harness, Mocks, Fault)> {
     let fault = Fault::default();
     let raised = fault.clone();
     let (harness, mocks) = Harness::start_with(config, move |params, runner| {
-        botshare_openarm_backbone::setup(params, runner, raised)
+        openamrobot_backbone::setup(params, runner, raised)
     })
     .await?;
     let identity = &mocks.deps.robot_identity;

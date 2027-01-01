@@ -332,7 +332,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dc0b364ead1874514c8c2855ab558056ebfeb775653e7ae45ff72f28f8f3166c"
 
 [[package]]
-name = "botshare_backbone"
+name = "botshare_mobile_base_backbone"
 version = "0.1.0"
 dependencies = [
  "base_control_core",
