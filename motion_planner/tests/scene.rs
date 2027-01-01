@@ -25,12 +25,15 @@ use collision_geometry::gjk::{self, Placed};
 use control_core::geometry::pose_arrays;
 use motion_planning_core::pose_from_parts;
 use peppygen::Parameters;
-use peppygen::exposed_actions::motion_planning::plan_joint_path::GoalGoalPositionConstraintsItem;
+use peppygen::exposed_actions::motion_planning::plan_joint_path::{
+    GoalGoalPositionConstraintsItem, GoalLinkClearancesItem,
+};
 use peppygen::exposed_services::motion_planning::apply_collision_objects::{
     ApplyCollisionObjectsObjectsItem as Object,
     ApplyCollisionObjectsObjectsItemShapesItem as Shape,
     ApplyCollisionObjectsObjectsItemShapesItemMeshVerticesItem as Vertex,
 };
+use peppygen::exposed_services::motion_planning::check_joint_path::CheckJointPathLinkClearancesItem;
 use peppygen::fixtures::exposed_actions::motion_planning::plan_joint_path::{
     FailureKind, GoalRequestData,
 };
@@ -260,7 +263,7 @@ async fn allow(
 /// arm under it starts outside the clearance of it: a start inside it is refused.
 fn box_across() -> Solid {
     let ((low, high), _) = table_across(&under_the_table(), &over_the_table());
-    let rise = parameters().min_clearance_m;
+    let rise = parameters().world_clearance_m;
     let raised = |corner: [f64; 3]| [corner[0], corner[1], corner[2] + rise];
     (raised(low), raised(high))
 }
@@ -294,7 +297,9 @@ async fn a_box_between_start_and_goal_is_avoided_until_it_is_removed() -> peppyg
         !through.clear
             && through.clear_waypoints == 0
             && through.reason.starts_with("on the run from the start, ")
-            && through.reason.contains(" from the map and the objects, "),
+            && through
+                .reason
+                .contains("openarm_left_ee_base_link 0.0204 m from box, nearer than the plan's obstacle clearance, 0.0210 m"),
         "the straight path through the box, with no camera: {through:?}"
     );
     let around = plan(&harness, &plan_to(&over_the_table()))
@@ -333,12 +338,12 @@ async fn a_box_between_start_and_goal_is_avoided_until_it_is_removed() -> peppyg
 }
 
 /// How far (m) the plan's clearance from the map and the objects lies above
-/// min_clearance_m (`motion_planning_core`'s README, A valid state).
+/// world_clearance_m (`motion_planning_core`'s README, A valid state).
 const WORLD_MARGIN_M: f64 = 0.001;
 
 /// The plan's clearance from the map and the objects (m), at the launcher's parameters.
 fn world_clearance_m() -> f64 {
-    parameters().min_clearance_m + WORLD_MARGIN_M
+    parameters().world_clearance_m + WORLD_MARGIN_M
 }
 
 /// How far (m) the fingers reach into an item between them, along the approach axis.
@@ -839,6 +844,62 @@ async fn a_held_item_keeps_out_of_contact_with_the_links_it_may_not_touch() -> p
     harness.shutdown().await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_plan_and_its_check_share_only_the_gripper_clearances_each_requests()
+-> peppygen::Result<()> {
+    let q = under_the_table();
+    let (harness, _mocks) = start_without_camera(&arms(q, right_ready())).await?;
+    let end =
+        grasp_pose(&q) * Translation3::new(0.0, 0.0, left_gripper(&q).front + 0.010 + SET_DOWN_M);
+    apply(&harness, vec![table_under(&end)])
+        .await
+        .expect("the table is added");
+    let mut target = q;
+    target[6] += 0.015;
+    let mut goal = plan_to(&target);
+    let Err(Ended::Failed(inside)) = plan(&harness, &goal).await else {
+        panic!("the gripper starts inside the world clearance");
+    };
+    assert_eq!(inside.kind, FailureKind::StartInCollision, "{inside}");
+    assert!(
+        inside
+            .message
+            .contains("0.0100 m from table, inside the clearance 0.0200 m"),
+        "{inside}"
+    );
+    let links: Vec<_> = gripper_links()
+        .into_iter()
+        .map(|link_name| GoalLinkClearancesItem {
+            link_name,
+            clearance_m: 0.005,
+        })
+        .collect();
+    goal.link_clearances = Some(links);
+    let planned = plan(&harness, &goal).await.expect("a plan above the table");
+    let path = left_path(
+        Some(&planned.arms[0].start_joint_positions),
+        &planned_waypoints(&planned),
+    );
+    let close = check_joint_path::RequestData {
+        link_clearances: goal.link_clearances.map(|links| {
+            links
+                .into_iter()
+                .map(|link| CheckJointPathLinkClearancesItem {
+                    link_name: link.link_name,
+                    clearance_m: link.clearance_m,
+                })
+                .collect()
+        }),
+        ..path.clone()
+    };
+    let (normal, reduced) = tokio::join!(check(&harness, &path), check(&harness, &close));
+    let reduced = reduced.expect("a check with the plan's clearances");
+    assert!(reduced.clear, "{reduced:?}");
+    assert_eq!(normal.expect("the default check").reason, inside.message);
+    assert_eq!(standing(&harness, q).await.reason, inside.message);
+    harness.shutdown().await
+}
+
 // A held item that ends `SHORT_M` past the gripper's front, set down on a table, brings
 // the table nearer the gripper than the clearance: with the item and the table paired
 // alone, a check and a plan from there are refused, the reason naming the gripper, the
@@ -936,7 +997,7 @@ async fn a_closed_mesh_about_the_arm_collides_and_an_open_one_is_refused() -> pe
 // get_planning_scene gives exactly what was set: the objects no link carries, in the
 // order of their ids, their shapes posed in their frames; the attached item under
 // attached_objects alone, posed in the grasp link's frame; the allowed pairs once each;
-// and the clearance and the voxel size the launcher sets. An add that replaces the table,
+// and the clearances and the voxel size the launcher sets. An add that replaces the table,
 // a move of it and a detach of the item keep the pairs, the item left where the hand held
 // it; a remove drops every pair that names the object.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -997,7 +1058,8 @@ async fn the_scene_gives_exactly_what_was_set() -> peppygen::Result<()> {
         "{:?} after {asked_at:?}",
         answer.timestamp
     );
-    assert_eq!(answer.clearance_m, parameters().min_clearance_m);
+    assert_eq!(answer.world_clearance_m, parameters().world_clearance_m);
+    assert_eq!(answer.self_clearance_m, parameters().self_clearance_m);
     assert_eq!(answer.voxel_size_m, parameters().voxel_size_m);
     let ids: Vec<&str> = answer.objects.iter().map(|o| o.id.as_str()).collect();
     assert_eq!(ids, ["cube", "table"]);
@@ -1539,7 +1601,7 @@ async fn objects_clear_the_map_and_their_points_mark_nothing() -> peppygen::Resu
     let straight = left_path(None, &[over_the_table()]);
     let blocked = |answer: check_joint_path::Response| {
         assert!(
-            !answer.clear && answer.reason.contains(" from the map and the objects, "),
+            !answer.clear && answer.reason.contains(common::INSIDE_MAP_CLEARANCE),
             "the straight path through the table's voxels: {answer:?}"
         );
     };
@@ -1670,7 +1732,7 @@ async fn depth_points_within_the_padding_of_an_object_mark_nothing() -> peppygen
             .expect("the slab is removed");
         let answer = check(&harness, &straight).await.expect("an answer");
         assert_eq!(
-            !answer.clear && answer.reason.contains(" from the map and the objects, "),
+            !answer.clear && answer.reason.contains(common::INSIDE_MAP_CLEARANCE),
             marked,
             "frames over a slab {gap} m below the table's top: {answer:?}"
         );

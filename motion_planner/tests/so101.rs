@@ -139,7 +139,8 @@ fn so101_parameters() -> Parameters {
         max_iterations: 20_000,
         max_range_m: 1.36,
         max_update_rate_hz: 5.0,
-        min_clearance_m: 0.0,
+        world_clearance_m: 0.0,
+        self_clearance_m: 0.0,
         occupancy_map_rate_hz: 1.0,
         padding_offset_m: 0.0,
         padding_scale: 0.0,
@@ -197,6 +198,7 @@ async fn started_at(q: &[f64; ARM_DOF]) -> peppygen::Result<(Harness, Mocks)> {
 /// The check of the arm from where it stands through `waypoints`.
 fn path_through(waypoints: &[[f64; ARM_DOF]]) -> check_joint_path::RequestData {
     check_joint_path::RequestData {
+        link_clearances: None,
         arms: vec![CheckJointPathArmsItem {
             arm_name: arm().name.clone(),
             start_joint_positions: None,
@@ -235,6 +237,7 @@ fn goal_of(
         planner: Planner::RrtConnect.name().to_string(),
         refiner: Refiner::None.name().to_string(),
         allowed_planning_time_s: PLANNING_TIME_S,
+        link_clearances: None,
     }
 }
 
@@ -395,7 +398,10 @@ async fn it_plans_around_a_box_the_straight_path_meets() -> peppygen::Result<()>
     enter_box(&harness, "box", tool_point(&HALFWAY), BOX_SIDE_M).await;
     let met = checked(&harness, &[ACROSS]).await;
     assert!(!met.clear, "the straight path keeps clear of the box");
-    assert!(met.reason.contains("the objects"), "{}", met.reason);
+    assert_eq!(
+        met.reason,
+        "on the run from the start, gripper_link 0.0009 m from box, nearer than the plan's obstacle clearance, 0.0010 m"
+    );
     let answer = plan(&harness, &joints_at(&ACROSS))
         .await
         .expect("a plan around the box");
@@ -519,6 +525,7 @@ async fn fraction_along(harness: &Harness, by: [f64; 3]) -> f64 {
             orientation: pose_arrays(&pose).1,
         }],
         avoid_collisions: true,
+        link_clearances: None,
     };
     let handle = cartesian::send_goal(harness, &goal, peppygen::DEFAULT_FEEDBACK_BOUND, TIMEOUT)
         .await

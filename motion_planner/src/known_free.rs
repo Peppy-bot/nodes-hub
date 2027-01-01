@@ -42,11 +42,11 @@ use occupancy_map::{Bounds, Key, VoxelMap};
 const ROUNDING: f64 = 1e-9;
 
 /// The margin within which a body of the robot frees a voxel no ray has reached:
-/// `min_clearance_m`, the clearance every state keeps from the map, plus half of `voxel_m`:
+/// `world_clearance_m`, the configured world clearance, plus half of `voxel_m`:
 /// a quarter of a voxel for a state within a quarter of a voxel of a state taken, and a
 /// quarter of a voxel to spare.
-pub fn margin(min_clearance_m: f64, voxel_m: f64) -> f64 {
-    min_clearance_m + voxel_m / 2.0
+pub fn margin(world_clearance_m: f64, voxel_m: f64) -> f64 {
+    world_clearance_m + voxel_m / 2.0
 }
 
 /// The voxels of a map's box, as a set of them indexes them: x slowest and z fastest, as the
@@ -892,7 +892,7 @@ mod tests {
     use control_core::positive_finite::PositiveFinite;
     use frame_tree::{FrameName, Transform, UnitQuaternion};
     use motion_planning_core::{
-        Arms, CheckRequest, Objects, PathFault, Scene, StartFault, check_path,
+        Arms, CheckRequest, Clearances, Objects, PathFault, Scene, StartFault, check_path,
     };
     use occupancy_map::{DistanceField, Scan, Voxel};
     use robot_description::PerArm;
@@ -992,7 +992,7 @@ mod tests {
                 start,
                 start_tolerance: [0.0; ARM_DOF],
                 waypoints,
-                min_clearance_m: 0.02,
+                clearances: Clearances::uniform(0.02),
                 deadline: Instant::now() + std::time::Duration::from_secs(60),
             },
         )

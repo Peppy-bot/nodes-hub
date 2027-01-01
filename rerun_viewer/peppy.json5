@@ -1,7 +1,7 @@
 // rerun_viewer: draws, live in one 3D view in a browser, what a robot stack
 // already has on the wire: the chest camera, its depth as points in the robot
 // frame, the arms and the collision shapes of the robot's links, the motion
-// planner's voxel map, and its planning scene with a shell of the clearance
+// planner's voxel map, and its planning scene with a shell of the world clearance
 // around each object and a log of each change. It only listens: it never
 // moves the robot and never changes the scene. It draws only the contracts it
 // lists here. See README.md.
@@ -11,7 +11,7 @@
     name: "rerun_viewer",
     tag: "v1",
     description: [
-      "Serves the Rerun web viewer and draws in it, live, what a robot stack has on the wire: the color and depth images of one camera, the depth samples as points in the robot frame, each arm's grasp point with a trail, each gripper's opening and each joint's position as plots, the collision shapes of each link of the robot's description (robot_identity) where the joints put them, the occupied cubes of motion_planning's voxel map as occupancy_map publishes them, and the planning scene of motion_planning: each object as its shapes, each attached object at its arm's grasp point, the allowed pairs, a see-through shell of the scene's clearance around each object, and a text log of each change of the scene.",
+      "Serves the Rerun web viewer and draws in it, live, what a robot stack has on the wire: the color and depth images of one camera, the depth samples as points in the robot frame, each arm's grasp point with a trail, each gripper's opening and each joint's position as plots, the collision shapes of each link of the robot's description (robot_identity) where the joints put them, the occupied cubes of motion_planning's voxel map as occupancy_map publishes them, and the planning scene of motion_planning: each object as its shapes, each attached object at its arm's grasp point, the allowed pairs, a see-through shell of the configured world clearance around each object, and a text log of each change of the scene.",
       "It only listens. It never moves the robot and never changes the planning scene.",
     ],
     depends_on: {

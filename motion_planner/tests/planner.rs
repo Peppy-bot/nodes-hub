@@ -208,7 +208,7 @@ async fn a_check_passes_a_planned_path_and_stops_before_the_table() -> peppygen:
         !through.clear
             && through.clear_waypoints == 0
             && through.reason.starts_with("on the run from the start, ")
-            && through.reason.contains(" from the map and the objects, "),
+            && through.reason.contains(common::INSIDE_MAP_CLEARANCE),
         "the straight path through the table: {through:?}"
     );
     let below = left_elbow(0.3);
@@ -226,7 +226,7 @@ async fn a_check_passes_a_planned_path_and_stops_before_the_table() -> peppygen:
         !stopped.clear
             && stopped.clear_waypoints == 1
             && stopped.reason.starts_with("on the run from waypoint 1, ")
-            && stopped.reason.contains(" from the map and the objects, "),
+            && stopped.reason.contains(common::INSIDE_MAP_CLEARANCE),
         "the path through the table after a waypoint below it: {stopped:?}"
     );
 

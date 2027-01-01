@@ -211,8 +211,7 @@ pub fn right_arm() -> describe_arms::ResponseData {
     )
 }
 
-/// A scene of the objects `objects` and the attached objects `attached`, a clearance of
-/// 0.04 m and the planner's cubes of 0.02 m.
+/// A scene with distinct world and self clearances and 0.02 m voxels.
 pub fn scene(
     objects: Vec<get_planning_scene::ResponseDataObjectsItem>,
     attached: Vec<get_planning_scene::ResponseDataAttachedObjectsItem>,
@@ -224,6 +223,7 @@ pub fn scene(
         attached,
         vec![],
         0.04,
+        0.01,
         0.02,
     )
 }
