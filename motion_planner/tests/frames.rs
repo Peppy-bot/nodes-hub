@@ -123,6 +123,7 @@ fn grasp_goal(
         planner: "rrt_connect".to_string(),
         refiner: "none".to_string(),
         allowed_planning_time_s: PLANNING_TIME_S,
+        link_clearances: None,
     }
 }
 
@@ -227,6 +228,7 @@ async fn a_record_the_tree_cannot_place_is_refused_before_anything_moves() -> pe
                 orientation,
             }],
             avoid_collisions: false,
+            link_clearances: None,
         };
         let handle = plan_cartesian_path::send_goal(
             &harness,
@@ -409,7 +411,7 @@ async fn a_frame_cuts_an_object_out_where_it_stood_at_the_frames_stamp() -> pepp
     take_three(2_000).await?;
     let blocked = check(&harness, &straight).await.expect("an answer");
     assert!(
-        !blocked.clear && blocked.reason.contains(" from the map and the objects, "),
+        !blocked.clear && blocked.reason.contains(common::INSIDE_MAP_CLEARANCE),
         "the table marked: {blocked:?}"
     );
     harness.shutdown().await
@@ -451,6 +453,7 @@ fn held_in_the_other_hand(
         planner: "rrt_connect".to_string(),
         refiner: "none".to_string(),
         allowed_planning_time_s: PLANNING_TIME_S,
+        link_clearances: None,
     }
 }
 

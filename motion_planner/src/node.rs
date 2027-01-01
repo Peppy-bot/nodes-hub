@@ -29,10 +29,10 @@ use control_core::{asking, receiving, serving};
 use frame_tree::{FrameName, LookupTime, Stamp, Transform};
 use motion_planning_core::{
     Arm, ArmGoal, Arms, AttachRequest, Body, CartesianFailure, CartesianRequest, CheckFailure,
-    CheckRequest, Collisions, Contact, DepthCamera, Goal, Holder, IkGoalSampler, ObjectRequest,
-    PathCheck, PathFault, PathOrientation, PlanFailure, PlanRequest, PlanningScene, Reference,
-    RobotLinks, RobotPart, Scene, SceneError, SelfModel, StartFault, Vacated, cartesian_path,
-    check_path, insert_cut_out, iteration_bound, plan_path, start_inside_limits,
+    CheckRequest, Clearances, Collisions, Contact, DepthCamera, Goal, Holder, IkGoalSampler,
+    ObjectRequest, PathCheck, PathFault, PathOrientation, PlanFailure, PlanRequest, PlanningScene,
+    Reference, RobotLinks, RobotPart, Scene, SceneError, SelfModel, StartFault, Vacated,
+    cartesian_path, check_path, insert_cut_out, iteration_bound, plan_path, start_inside_limits,
 };
 use occupancy_map::{DistanceField, MeshFilterSettings, Scan, VoxelMap};
 use ompl_bridge::PLANNING_THREADS;
@@ -72,7 +72,7 @@ use crate::known_free::{
 use crate::own_body::OwnBody;
 use crate::request::{
     ArmGoals, ArmStarts, CartesianQuery, CheckQuery, PlanQuery, RequestError, listed,
-    parse_cartesian, parse_check, parse_plan,
+    moving_clearances, parse_cartesian, parse_check, parse_plan,
 };
 use crate::robot::{ArmModel, RobotModel, model};
 use crate::scene::{
@@ -125,8 +125,8 @@ const OWN_BODY_WAY_OUT: &str = "move the arms to the home posture with move_to_h
                                 plan from there";
 /// What a refusal of a start where a body touches the map or an object, or stands inside
 /// the clearance from it, tells the caller to do.
-const CLEAR_OR_ALLOW_WAY_OUT: &str = "move the arms clear first, or allow the pair with \
-                                      set_allowed_collision";
+const CLEAR_OR_ALLOW_WAY_OUT: &str = "move the arms clear first, or if either body is a \
+                                      scene object, allow the pair with set_allowed_collision";
 /// What a refusal says after its fault when, with unseen_space "occupied", the request
 /// passes on the map as the camera saw it.
 const UNSEEN_CAUSE: &str = "the cause is space the camera has not seen, which counts as \
@@ -145,7 +145,7 @@ struct CameraLinks {
 /// The depth camera's slots, as the launcher bound them.
 enum CameraSlots {
     /// The camera's slots bound.
-    Linked(CameraLinks),
+    Linked(Box<CameraLinks>),
     /// The camera and geometry slots vacant: the map stays empty.
     Vacant,
     /// Any other binding: the map waits on a camera it cannot read, for the reason
@@ -170,10 +170,10 @@ fn camera_slots(runner: &NodeRunner) -> CameraSlots {
             .collect()
     };
     match (slots.map(|(_, producer)| producer), tree_bound) {
-        ([Some(camera), Some(geometry)], true) => CameraSlots::Linked(CameraLinks {
+        ([Some(camera), Some(geometry)], true) => CameraSlots::Linked(Box::new(CameraLinks {
             camera: camera.clone(),
             geometry: geometry.clone(),
-        }),
+        })),
         ([None, None], _) => CameraSlots::Vacant,
         _ => CameraSlots::Mixed(format!(
             "the launcher binds the planner's {} and leaves its {} vacant; bind camera, \
@@ -721,7 +721,7 @@ fn serve_robot<const N: usize, const D: usize, const K: usize>(
     }
     match slots {
         CameraSlots::Linked(links) => {
-            tokio::spawn(follow_depth(runner.clone(), node.clone(), links));
+            tokio::spawn(follow_depth(runner.clone(), node.clone(), *links));
         }
         CameraSlots::Vacant => info!("{NO_CAMERA}"),
         CameraSlots::Mixed(reason) => {
@@ -844,10 +844,11 @@ fn start<const N: usize, const D: usize, const K: usize>(
     );
     let voxels = VoxelMap::new(frame.clone(), config.voxel_size, config.bounds)?;
     info!(
-        "motion planner: {}, {} m voxels, clearance {} m, {} attempts",
+        "motion planner: {}, {} m voxels, world clearance {} m, self clearance {} m, {} attempts",
         model_id,
         config.voxel_size.get(),
-        config.min_clearance_m,
+        config.world_clearance_m,
+        config.self_clearance_m,
         config.planning_attempts
     );
     let unseen = match config.known_free.unseen_space {
@@ -908,7 +909,7 @@ fn known_free<const N: usize, const K: usize>(
 ) -> std::result::Result<KnownFree, Box<dyn std::error::Error + Send + Sync>> {
     let started = Instant::now();
     let grid = VoxelGrid::of(voxels, &config.bounds);
-    let margin = crate::known_free::margin(config.min_clearance_m, voxels.voxel_size());
+    let margin = crate::known_free::margin(config.world_clearance_m, voxels.voxel_size());
     let mut body = VoxelSet::empty(&grid);
     for (_, pieces) in own.model.clone().fixed_pieces_in_root() {
         body.add_bodies(&grid, pieces.into_iter().map(Body::Piece), margin);
@@ -2356,6 +2357,7 @@ fn check_group<const N: usize, const D: usize, const K: usize, const G: usize>(
     standing: &ArmJoints<N, K>,
     self_model: &dyn SelfModel<G>,
     paths: &ArmPaths<N, K>,
+    clearances: Clearances<'_>,
     deadline: Instant,
 ) -> std::result::Result<std::result::Result<PathCheck, CheckFailure>, FingerFault> {
     let path_of = |arm: ArmId| {
@@ -2376,7 +2378,7 @@ fn check_group<const N: usize, const D: usize, const K: usize, const G: usize>(
                 start,
                 start_tolerance: start_tolerance(&node.config),
                 waypoints: &waypoints,
-                min_clearance_m: node.config.min_clearance_m,
+                clearances,
                 deadline,
             },
         )
@@ -2610,8 +2612,8 @@ fn allow_pairs<const N: usize, const D: usize, const K: usize>(
         .map_err(Refusal::from)
 }
 
-/// Serves get_planning_scene: the scene in the robot frame (`planning_scene`), the clearance
-/// each state keeps, and the side of the map's voxels; a placement the tree cannot make
+/// Serves get_planning_scene: the scene in the robot frame (`planning_scene`), the configured
+/// clearances and the side of the map's voxels. A placement the tree cannot make
 /// refuses the call with its failure kind, naming the objects it places. The service listens
 /// from the first time of the node's clock on. A call blocks its handler's thread in place
 /// while it waits on the scene, which a frame's intake holds.
@@ -2644,8 +2646,11 @@ fn planning_scene<const N: usize, const D: usize, const K: usize>(
     let snapshot = {
         let mut held = lock(&node.scene);
         placed.move_into(&mut held);
-        held.scene
-            .snapshot(node.config.min_clearance_m, node.config.voxel_size.get())
+        held.scene.snapshot(
+            node.config.world_clearance_m,
+            node.config.self_clearance_m,
+            node.config.voxel_size.get(),
+        )
     };
     let timestamp = match placed.times.as_slice() {
         [] => wait_for(node.robot_frame_timestamp()),
@@ -2785,8 +2790,11 @@ fn check<const N: usize, const D: usize, const K: usize>(
     request: &check_joint_path::RequestData,
     deadline: Instant,
 ) -> std::result::Result<check_joint_path::Response, PlacingRefusal> {
-    let CheckQuery { starts, waypoints } =
-        parse_check(request, &node.arms).map_err(Refusal::Rejected)?;
+    let CheckQuery {
+        starts,
+        waypoints,
+        link_clearances,
+    } = parse_check(request, &node.arms).map_err(Refusal::Rejected)?;
     let latest = node.latest();
     let own = node.own_at(latest.as_ref());
     let snapshot = Snapshot::of(node, latest, own)?;
@@ -2804,7 +2812,10 @@ fn check<const N: usize, const D: usize, const K: usize>(
         .filter(|arm| paths[*arm].is_some())
         .collect();
     let moved: Vec<ArmId> = named.iter().copied().filter(|arm| !still(*arm)).collect();
-    let group = Group::of(if moved.is_empty() { &named } else { &moved });
+    let moving = if moved.is_empty() { &named } else { &moved };
+    let group = Group::of(moving);
+    let link_clearances = moving_clearances(&node.arms, moving, link_clearances);
+    let clearances = node.config.clearances(&link_clearances);
     let check_on = |on: MapOf| {
         match group {
             Group::One(arm) => {
@@ -2817,6 +2828,7 @@ fn check<const N: usize, const D: usize, const K: usize>(
                     &standing,
                     &self_model,
                     &paths,
+                    clearances,
                     deadline,
                 )
             }
@@ -2830,6 +2842,7 @@ fn check<const N: usize, const D: usize, const K: usize>(
                     &standing,
                     &self_model,
                     &paths,
+                    clearances,
                     deadline,
                 )
             }
@@ -3327,7 +3340,7 @@ fn plan_group<'g, const N: usize, const D: usize, const K: usize, const G: usize
 /// ends.
 fn plan_request<'a, const N: usize, const K: usize, const G: usize>(
     config: &Config,
-    query: &PlanQuery<N, K>,
+    query: &'a PlanQuery<N, K>,
     start: [f64; G],
     goals: Vec<ArmGoal<'a, N>>,
     path_orientations: &'a [PathOrientation<'a>],
@@ -3347,7 +3360,7 @@ fn plan_request<'a, const N: usize, const K: usize, const G: usize>(
         max_iterations: iteration_bound(planner, config.max_iterations),
         attempts: config.planning_attempts,
         seed: PLAN_SEED,
-        min_clearance_m: config.min_clearance_m,
+        clearances: config.clearances(&query.link_clearances),
         stop: Some(stop),
     }
 }
@@ -3472,7 +3485,7 @@ fn cartesian<const N: usize, const D: usize, const K: usize>(
             |arms, scene| {
                 let collisions = Collisions::Checked {
                     scene,
-                    min_clearance_m: node.config.min_clearance_m,
+                    clearances: node.config.clearances(&query.link_clearances),
                 };
                 cartesian_path(
                     arms,
@@ -3614,7 +3627,7 @@ mod tests {
     use occupancy_map::Voxel;
     use peppygen::exposed_actions::motion_planning::plan_joint_path::{
         GoalArmsItem, GoalGoalJointConstraintsItem, GoalGoalOrientationConstraintsItem,
-        GoalGoalPositionConstraintsItem,
+        GoalGoalPositionConstraintsItem, GoalLinkClearancesItem,
     };
     use peppygen::exposed_services::motion_planning::apply_collision_objects::{
         ApplyCollisionObjectsObjectsItem, ApplyCollisionObjectsObjectsItemShapesItem,
@@ -3849,6 +3862,7 @@ mod tests {
     /// `waypoints`.
     fn path_of(arm: ArmId, waypoints: &[[f64; ARM_DOF]]) -> check_joint_path::RequestData {
         check_joint_path::RequestData {
+            link_clearances: None,
             arms: vec![CheckJointPathArmsItem {
                 arm_name: arm_name(arm),
                 start_joint_positions: None,
@@ -3887,6 +3901,7 @@ mod tests {
             planner: Planner::RrtConnect.name().to_string(),
             refiner: Refiner::None.name().to_string(),
             allowed_planning_time_s: crate::request::MAX_PLANNING_TIME_S,
+            link_clearances: None,
         }
     }
 
@@ -3936,7 +3951,7 @@ mod tests {
     fn a_path_keeps_clear_of_the_other_arm_where_it_was_measured() {
         let node = started(
             &Parameters {
-                min_clearance_m: CLEARANCE_THE_SWUNG_SHOULDER_IS_DRAWN_AT_M,
+                self_clearance_m: CLEARANCE_THE_SWUNG_SHOULDER_IS_DRAWN_AT_M,
                 ..parameters()
             },
             false,
@@ -3959,10 +3974,9 @@ mod tests {
         assert!(
             !blocked.clear
                 && blocked.clear_waypoints == 0
-                && blocked.reason.starts_with("on the run from the start, ")
-                && blocked
-                    .reason
-                    .contains("the robot's own links and what they carry come"),
+                && blocked.reason
+                    == "on the run from the start, openarm_left_ee_link2 0.0419 m \
+                    from openarm_right_ee_link1, nearer than the plan's clearance, 0.0420 m",
             "the reach across with the right shoulder swung in: {blocked:?}"
         );
     }
@@ -3971,6 +3985,7 @@ mod tests {
     /// where it stands.
     fn paths_of(paths: &[(ArmId, &[[f64; ARM_DOF]])]) -> check_joint_path::RequestData {
         check_joint_path::RequestData {
+            link_clearances: None,
             arms: paths
                 .iter()
                 .flat_map(|(arm, waypoints)| path_of(*arm, waypoints).arms)
@@ -4030,9 +4045,24 @@ mod tests {
         let node = started(&parameters(), false);
         measure_at(&node, SystemTime::UNIX_EPOCH, still());
         let right = elbow_at(RIGHT, 1.3);
-        let taken =
-            admit(&node, &goal_of(&node, &[(RIGHT, right)], &[LEFT])).expect("the goal is taken");
+        let goal = GoalRequestData {
+            link_clearances: Some(
+                [LEFT, RIGHT]
+                    .map(|arm| GoalLinkClearancesItem {
+                        link_name: node.arms[arm].gripper_links[0].clone(),
+                        clearance_m: 0.005,
+                    })
+                    .into(),
+            ),
+            ..goal_of(&node, &[(RIGHT, right)], &[LEFT])
+        };
+        let taken = admit(&node, &goal).expect("the goal is taken");
         let (_, arms, _) = plan(&node, &taken, &AtomicBool::new(false)).expect("a path");
+        assert_eq!(taken.query.link_clearances.len(), 1);
+        assert_eq!(
+            taken.query.link_clearances[0].link_name,
+            node.arms[RIGHT].gripper_links[0]
+        );
         let [moving, held] = arms.as_slice() else {
             panic!("the answer holds both arms: {arms:?}");
         };
@@ -4056,12 +4086,14 @@ mod tests {
         let node = started(&parameters(), false);
         measure_at(&node, SystemTime::UNIX_EPOCH, still());
         let (left, right) = (elbow_at(LEFT, 1.3), elbow_at(RIGHT, 1.3));
-        let beside = check(
-            &node,
-            &paths_of(&[(LEFT, &[ready(LEFT)]), (RIGHT, &[right])]),
-            an_hour_on(),
-        )
-        .expect("an answer");
+        let path = check_joint_path::RequestData {
+            link_clearances: Some(vec![check_joint_path::CheckJointPathLinkClearancesItem {
+                link_name: node.arms[LEFT].gripper_links[0].clone(),
+                clearance_m: 0.005,
+            }]),
+            ..paths_of(&[(LEFT, &[ready(LEFT)]), (RIGHT, &[right])])
+        };
+        let beside = check(&node, &path, an_hour_on()).expect("an answer");
         assert!(beside.clear && beside.clear_waypoints == 1, "{beside:?}");
         let both = check(
             &node,
@@ -4079,16 +4111,16 @@ mod tests {
         assert!(
             !crossed.clear
                 && crossed.clear_waypoints == 0
-                && crossed
-                    .reason
-                    .contains("the robot's own links and what they carry come"),
+                && crossed.reason
+                    == "on the run from the start, openarm_left_ee_link1 0.0217 m \
+                    from openarm_right_ee_link1, nearer than the plan's clearance, 0.0220 m",
             "{crossed:?}"
         );
     }
 
     // An arm whose every waypoint is its start stands still beside an arm that moves: its
     // pairs with the torso are not checked. With its third joint turned up from Ready until
-    // its gripper stands 2 cm from the torso, half the clearance, the left arm standing
+    // its gripper stands 2 cm from the torso, just inside the plan's clearance, the left arm standing
     // there beside the right elbow's bend passes; checked alone, every arm standing still,
     // it moves and falls short of the clearance at its waypoint.
     #[test]
@@ -4137,6 +4169,7 @@ mod tests {
         let beside = check(
             &node,
             &check_joint_path::RequestData {
+                link_clearances: None,
                 arms: [
                     held_by(LEFT, left, left),
                     held_by(RIGHT, right, elbow_at(RIGHT, 1.3)),
@@ -4150,6 +4183,7 @@ mod tests {
         let alone = check(
             &node,
             &check_joint_path::RequestData {
+                link_clearances: None,
                 arms: held_by(LEFT, left, left),
             },
             an_hour_on(),
@@ -4285,6 +4319,7 @@ mod tests {
                 orientation,
             }],
             avoid_collisions: true,
+            link_clearances: None,
         };
         let taken = on_a_runtime(|| admit_cartesian(&node, &goal)).expect("the goal is taken");
         assert!(matches!(
@@ -5583,7 +5618,10 @@ mod tests {
         };
         allow_pairs(&node, &pair(vec![OCCUPANCY_MAP.to_string()], true)).expect("allowed");
         assert_eq!(
-            lock(&node.scene).scene.snapshot(0.0, 0.0).allowed_pairs,
+            lock(&node.scene)
+                .scene
+                .snapshot(0.0, 0.0, 0.0)
+                .allowed_pairs,
             [["box".to_string(), OCCUPANCY_MAP.to_string()]]
         );
         let (scene, voxels) = (lock(&node.scene).scene.clone(), known_voxels(&node));
@@ -5689,7 +5727,10 @@ mod tests {
             "{failure}"
         );
         assert!(failure.message.starts_with(BOX_UNPLACED), "{failure}");
-        let held = lock(&node.scene).scene.snapshot(0.0, 0.0).attached_objects;
+        let held = lock(&node.scene)
+            .scene
+            .snapshot(0.0, 0.0, 0.0)
+            .attached_objects;
         assert_eq!(
             held.iter()
                 .map(|attached| attached.object.id.as_str())

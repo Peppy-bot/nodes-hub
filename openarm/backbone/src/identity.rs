@@ -13,11 +13,11 @@ use std::time::Duration;
 use control_core::asking;
 use peppygen::NodeRunner;
 use peppygen::consumed_services::robot_identity::{get_description, get_identity};
-use robot_description::Driven;
+use robot_description::{Driven, UndrivenModel};
 use srs_model::ARM_DOF;
 
 use crate::node::NodeError;
-use crate::robot::{ARMS, LIMBS};
+use arm_control_core::robot::{ARMS, LIMBS};
 
 /// How long the initializer may take to answer each question: the description carries
 /// the collision meshes.
@@ -68,9 +68,28 @@ async fn ask(runner: &NodeRunner) -> peppygen::Result<Answer> {
 /// The bundled model `answer` names, held to this node's arms and to the description
 /// `answer` describes.
 fn driven_by(answer: Answer) -> Result<Driven<ARM_DOF, ARMS>, NodeError> {
-    let driven = LIMBS
-        .model(&answer.model)
-        .map_err(|undriven| NodeError::Model(undriven.into()))?;
+    let fixed_models = || {
+        LIMBS
+            .models()
+            .filter(|model| matches!(model.description().lift(), Ok(None)))
+            .map(|model| model.id())
+            .collect()
+    };
+    let driven = LIMBS.model(&answer.model).map_err(|mut error| {
+        if let UndrivenModel::OtherArms { fitting, .. } = &mut error {
+            *fitting = fixed_models();
+        }
+        NodeError::Model(error.into())
+    })?;
+    if !matches!(driven.description().lift(), Ok(None)) {
+        return Err(NodeError::Model(
+            UndrivenModel::Unlisted {
+                model: answer.model,
+                driven: fixed_models(),
+            }
+            .into(),
+        ));
+    }
     driven.model().hold_digest(&answer.digest)?;
     Ok(driven)
 }
@@ -119,6 +138,17 @@ mod tests {
                     .ends_with("the models of that shape are \"openarm_v1\" and \"openarm_v2\""),
             "{model}"
         );
+    }
+
+    #[test]
+    fn the_fixed_backbone_refuses_a_lift_mounted_robot() {
+        let model = arm_control_core::fixtures::MOBILE;
+        let refusal = driven_by(answer_of(model)).expect_err("the arms need a measured mount");
+        assert!(matches!(refusal,
+            NodeError::Model(arm_control_core::robot::ModelError::Undriven(
+                UndrivenModel::Unlisted { driven, .. }
+            )) if driven == ["openarm_v1", "openarm_v2"]
+        ));
     }
 
     // An initializer that serves another build of the model's description is refused,

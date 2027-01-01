@@ -10,7 +10,9 @@ mod common;
 use chain_kinematics::nalgebra::{Isometry3, Translation3, Vector3};
 use control_core::geometry::pose_arrays;
 use motion_planner::node::NO_DEPTH_FRAME;
-use peppygen::exposed_actions::motion_planning::plan_cartesian_path::GoalWaypointsItem;
+use peppygen::exposed_actions::motion_planning::plan_cartesian_path::{
+    GoalLinkClearancesItem, GoalWaypointsItem,
+};
 use peppygen::fixtures::exposed_actions::motion_planning::plan_cartesian_path::{
     CancelState, Failure, FailureKind, GoalRequestData, ResultData, ResultOutcome, send_goal,
 };
@@ -42,6 +44,7 @@ fn path_through(poses: &[Isometry3<f64>], avoid_collisions: bool) -> GoalRequest
             })
             .collect(),
         avoid_collisions,
+        link_clearances: None,
     }
 }
 
@@ -188,6 +191,21 @@ fn up_from(start: &[f64; ARM_DOF], avoid_collisions: bool) -> GoalRequestData {
     }
 }
 
+fn up_with_zero_gripper_clearance(start: &[f64; ARM_DOF]) -> GoalRequestData {
+    let gripper = OPENARM_V2.arms[LEFT]
+        .gripper_links
+        .iter()
+        .map(|name| GoalLinkClearancesItem {
+            link_name: name.clone(),
+            clearance_m: 0.0,
+        })
+        .collect();
+    GoalRequestData {
+        link_clearances: Some(gripper),
+        ..up_from(start, true)
+    }
+}
+
 // A start in contact with a table the camera sees fails once taken, naming the pair and the
 // way out; with collisions unchecked, the same start walks.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -203,6 +221,12 @@ async fn a_start_in_contact_fails_unless_collisions_go_unchecked() -> peppygen::
             && failed.message.ends_with(CLEAR_OR_ALLOW_WAY_OUT),
         "{failed}"
     );
+    let Err(Ended::Failed(overlap)) =
+        path(&harness, &up_with_zero_gripper_clearance(&crossing)).await
+    else {
+        panic!("zero clearance still checks for contact");
+    };
+    assert_eq!(overlap.kind, FailureKind::StartInCollision, "{overlap}");
     assert!(
         path(&harness, &up_from(&crossing, false)).await.is_ok(),
         "the same start with collisions unchecked walks"
@@ -217,10 +241,9 @@ const LIFT_STEPS: u32 = 200;
 
 // The first start out of contact with a table the camera sees, on the motion up from where
 // the hand crosses its top, stands inside the clearance from it: a path from there fails
-// once taken, naming the pair and the way out; with collisions unchecked, it walks.
+// once taken, naming the pair and the way out. With zero clearance on just the gripper it walks.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_start_inside_the_clearance_fails_unless_collisions_go_unchecked() -> peppygen::Result<()>
-{
+async fn a_gripper_clearance_applies_to_the_map_for_one_cartesian_path() -> peppygen::Result<()> {
     let (harness, _mocks, crossing_t) = under_a_seen_table().await?;
     let mut out_of_contact = None;
     for step in 1..=LIFT_STEPS {
@@ -250,6 +273,11 @@ async fn a_start_inside_the_clearance_fails_unless_collisions_go_unchecked() -> 
         path(&harness, &up_from(&start, false)).await.is_ok(),
         "the same start with collisions unchecked walks"
     );
+    let checked = path(&harness, &up_with_zero_gripper_clearance(&start))
+        .await
+        .expect("the gripper can lift away from the table");
+    assert!(checked.map_stamp.is_some());
+    assert_eq!(checked.fraction, 1.0);
     harness.shutdown().await
 }
 
@@ -289,6 +317,16 @@ async fn a_cancel_ends_the_goal_cancelled() -> peppygen::Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_refusal_comes_before_acceptance() -> peppygen::Result<()> {
     let (harness, _mocks) = start_without_camera(&arms(left_ready(), right_ready())).await?;
+    let unchecked = GoalRequestData {
+        avoid_collisions: false,
+        ..up_with_zero_gripper_clearance(&left_ready())
+    };
+    let refused = refusal(&harness, &unchecked).await;
+    assert_eq!(refused.kind, FailureKind::Rejected, "{refused}");
+    assert!(
+        refused.message.contains("set avoid_collisions to true"),
+        "{refused}"
+    );
     let inner = GoalRequestData {
         link_name: "openarm_left_link3".to_string(),
         ..path_through(&[hand(&left_ready())], true)

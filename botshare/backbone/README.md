@@ -12,7 +12,7 @@ to there.
 The node asks the robot's initializer for the robot's model on
 robot_identity's `get_identity`, and for the digest of the description it
 serves on `get_description`, as openarm_backbone does (`identity.rs`): the
-model's URDF in robot_description gives the base (`model.rs`), and the node
+model's URDF in robot_description gives the base (`base_control_core::model`), and the node
 holds the served digest to the one of the bundled description it was built
 with. It answers `describe_base` from then, and runs its goals, its streams
 and the robot stop once the follow of the fleet has given its first listing
@@ -39,7 +39,7 @@ long): the messages of the publishers bound to its `other_transforms` link,
 the robot's initializer with the model's fixed joints, and the transforms it
 publishes itself, odom to base_footprint and its wheel joints, each taken into
 the tree as it publishes them (`follow.rs` follows the others, and
-`control.rs` takes its own). Each goal and each setpoint is placed by the
+`port.rs` takes its own). Each goal and each setpoint is placed by the
 tree, waiting up to `lookup_timeout_s` on the node's clock for it
 (control_core's `Placer`): a move_base target in odom and in the robot frame,
 where its frame stands at the latest time or, at a timestamp, where it stood
@@ -65,7 +65,7 @@ their own time, so a velocity in the robot frame stands in it at any time.
 
 ## The step
 
-`control::run` owns the loop. It takes every event in arrival order: a wheel
+`base_control_core::control::run` owns the loop. It takes every event in arrival order: a wheel
 measurement, a writer's setpoint, an accepted goal and a robot stop. After
 each, at each tick of the simulation's clock and at each step of
 `1 / smoothing_frequency_hz` on the node's clock, it reads the node's clock
@@ -149,7 +149,7 @@ once the timestamp is more than 0.5 s old. A zero can omit its timestamp and
 stops the base even if the timestamp is old. A fresh setpoint can drive again
 immediately while the base follows the writer.
 
-The writer owns the stream for 0.5 s after each valid arrival (`follower.rs`).
+The writer owns the stream for 0.5 s after each valid arrival (`base_control_core::follower`).
 The end of its turn ends the stream at once. A hold drops a valid setpoint and
 counts it toward this window. Its arrival time determines whether a pause has
 elapsed, even when the next report goes out before the transform arrives. A setpoint waiting
@@ -180,7 +180,7 @@ holds in its `follow_state`:
 for no rule, when a value is not finite, when the robot's tree cannot place
 it, and when, placed in the robot frame, its linear_velocity's z or its
 angular_velocity's x or y lies farther than 1e-9 from 0, as drive_link counts
-such a setpoint as no setpoint (`streams.rs`).
+such a setpoint as no setpoint (`base_control_core::streams`).
 
 ## The robot stop
 
@@ -274,10 +274,10 @@ whose stamp lies within 0.2 s of the newest lies within its rest bound,
 `linear_limits.rest_velocity`, 0 along y, and for the turn rate twice
 `linear_limits.rest_velocity` over the wheel separation, the turn of the two
 wheels each at `linear_limits.rest_velocity` as the odometry reads it
-(`config.rs`'s `RestBounds`, `rest.rs`).
+(`base_control_core::config` and `base_control_core::rest`).
 
 The node publishes the transforms it measures on `transforms`, each set in a
-message of its own (`transforms.rs`). Before each `base_states` goes the
+message of its own (`base_control_core::transforms`). Before each `base_states` goes the
 transform odom to base_footprint at the pose the state reports, under the
 state's stamp and started at its `odometry_start_timestamp`, so it starts over
 with each epoch. The robot's tree takes it first, and the goals are placed by
@@ -292,7 +292,7 @@ publishes nothing on `static_transforms`.
 
 ## Goals
 
-The handlers check each goal in base_motion's order (`goal.rs`, `actions.rs`):
+The handlers check each goal in base_motion's order (`base_control_core::goal` and `actions.rs`):
 they refuse a value the base does not take with `rejected`; place the goal by
 the robot's tree, refusing one the tree cannot place with the kind of the
 lookup, `unknown_frame`, `no_chain`, `extrapolation` or `broken_tree`; refuse
@@ -325,7 +325,7 @@ reached 0, its message giving the base's velocity then.
 
 `move_base` takes a target, which it places in odom at acceptance and steers
 to there, settle tolerances no finer than the base takes, and a duration and a
-settle timeout from 0 to 60 s (`move_control.rs`). The plan times, from where
+settle timeout from 0 to 60 s (`base_control_core::move_control`). The plan times, from where
 the robot frame stands at acceptance, the turn toward the target, the drive
 ahead and the turn to the target's heading, each turn the shorter way, as the
 fastest moves describe_base's limits allow at the speed of the way each leg
@@ -415,7 +415,7 @@ derived from `linear_limits.rest_velocity` as above, and the four corners of
 its footprint, counterclockwise, in base_footprint at every time. Each
 `drive_states` gives the writer the same `linear_limits` and
 `angular_limits`: `describe_base` and `drive_states` take them from
-`BaseConfig::motion_limits` (`config.rs`).
+`BaseConfig::motion_limits` (`base_control_core::config`).
 
 ## Module map
 
@@ -427,21 +427,19 @@ its footprint, counterclockwise, in base_footprint at every time. Each
 | `startup.rs` | the wait for the robot's initializer to report the robot ready |
 | `fleet.rs` | the follow of the fleet into the halt gate |
 | `follow.rs` | the other publishers of the robot's tree, taken into it |
-| `config.rs` | every parameter parsed once, refused by name, and with the model's base, what the node runs on |
-| `model.rs` | the base a model's URDF gives: its wheels and its outline |
-| `control.rs` | the control loop: events, steps, the odometry epochs, the goal in flight, the wheel setpoints, the reports and the transforms |
-| `transforms.rs` | the messages of transforms: odom to base_footprint, and the wheel joints at their angles |
-| `follower.rs` | whether the base follows its writer of drive_link, by the writer's turn and the holds that keep the base from it |
-| `reports.rs` | wheel measurements waiting for the clock and the state the base reports |
-| `rest.rs` | base_state's rest over the last 0.2 s of base_states |
-| `move_control.rs` | move_base's plan and its steering, pure |
-| `goal.rs` | the base_motion goals parsed off the wire, and their placed values held to the floor plane and the base's limits |
-| `status.rs` | what a goal is admitted on, the halt gate among it |
+| `config.rs` | generated parameters mapped to the shared base settings |
+| `port.rs` | publishers, writer turns and action contexts |
 | `actions.rs` | the drive_base and move_base handlers |
 | `streams.rs` | the wheel and setpoint subscriptions |
 | `services.rs` | describe_base and the robot stop |
 | `failure.rs` | the failure kinds of the goals, given to each generated member with those of a placement |
-| `clock.rs` | the node's clock, wall or simulated, in integer nanoseconds, and the wire times |
+| `clock.rs` | the node's clock, wall or simulated, in integer nanoseconds |
+
+The [shared base controller](https://github.com/Peppy-bot/public-peppy-libs/tree/main/base_control_core)
+owns the motion loop, the drive_link follower, base_motion goals, odometry,
+rest, silence and stop behavior. It derives wheel geometry from the model.
+This node requires the standalone footprint, which allows only the wheels
+to move.
 
 ## Parameters and links
 
@@ -472,7 +470,10 @@ peppy node add /path/to/nodes-hub/botshare/backbone -sb
 # A base over MCP in a simulation:
 peppy stack launch botshare_simulation --with robot_control
 
-# Unit and harness tests; the harness tests run the node on a simulated clock
-# the test ticks:
-cargo test
+# The node harnesses advance a simulated clock.
+cargo test --locked
 ```
+
+Run `cargo test --locked` in
+[`base_control_core`](https://github.com/Peppy-bot/public-peppy-libs/tree/main/base_control_core)
+to exercise motion goals, wheel odometry, rest and silence.

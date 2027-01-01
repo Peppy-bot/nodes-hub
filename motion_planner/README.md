@@ -60,11 +60,8 @@ counts, a shape outside those, an arm whose base a moving joint carries, a gripp
 that carries another moving link, a gripper that moves no finger, or a gripper that closes
 along no axis of its grasp frame.
 
-At home, as its SRDF gives it, with the grippers closed, an OpenArm v2's bodies stand
-0.077 m apart at the least, a hand from the torso. At 0.4 of a gripper's opening a finger
-stands 0.050 m from the torso there, and at 0.5 or more within the self clearance (0.039 m
-at 0.5), so a plan to home is `unreachable`, the message naming the finger and the torso,
-until the gripper closes.
+At the OpenArm launcher's 20 mm self clearance, both OpenArm models can plan from Home
+to Ready and back with their grippers open or closed.
 
 An SO-101 has one arm, folded onto itself as it rests: its links touch in its self model, so
 a plan from there is refused, `start_in_collision`, the message saying to move the arms to
@@ -278,7 +275,7 @@ step here:
   bottom edge of its picture. The rule reads the view of the newest frame only, so it is
   for a camera fixed in the robot frame. It frees nothing when the point straight below
   the camera lies in its picture, which the node logs once.
-- The margin is `min_clearance_m` plus half of `voxel_size_m`, from a body to a voxel's
+- The margin is `world_clearance_m` plus half of `voxel_size_m`, from a body to a voxel's
   box, as the clearance check measures them. A task takes each arm's newest measured state
   every 50 ms, and each plan and check takes the newest one: the straight joint motion
   from the state taken before, in steps that move no point of the arm more than a quarter
@@ -289,9 +286,10 @@ step here:
   either end, in the same steps, with the fingers at every opening of the gripper in steps
   that move no point of them more than a quarter of a voxel. Every state of a run through the states taken lies within a quarter of a voxel
   of one, so a repeat of a measured motion, or a run along a known-free path, keeps
-  `min_clearance_m` plus a quarter of a voxel from every voxel counted occupied, more than
-  a plan's clearance. A clear of the map, or a restart of the history on a clock that went
-  back, starts the sweep again from the fixed body when every arm stands within
+  `world_clearance_m` plus a quarter of a voxel from every voxel counted occupied.
+  A request's `link_clearances` never change the sweep. Clearing the map or restarting
+  the history after a clock moves back restarts the sweep from the fixed body when
+  every arm stands within
   `start_tolerance_rad` of the first position of its known-free path, or has none, at the
   next state taken; when an arm stands elsewhere, the sweep stays, so the arm can go back
   the way it came.
@@ -307,7 +305,7 @@ step here:
   sees them or the robot shows them clear. An attach leaves them cleared, the object going
   with the hand, which sweeps its space.
 - An object allowed to touch `occupancy_map` (`set_allowed_collision`) is exempt from the
-  voxels the camera saw occupied, and keeps `min_clearance_m` from those counted occupied
+  voxels the camera saw occupied, and keeps `world_clearance_m` from those counted occupied
   because no ray has reached them.
 - A refusal whose request passes on the map as the camera saw it says that space the
   camera has not seen is the cause: a check that gets further there, a start refused only
@@ -371,6 +369,38 @@ moving transform places the robot frame, the time the node read the scene on its
 each attached object in `frame`, the link that carries it. In a simulation the node serves
 `get_planning_scene` from the clock's first tick on.
 
+## Clearances
+
+`world_clearance_m` sets the gap a link keeps from occupied voxels and scene obstacles.
+`self_clearance_m` sets the gap between links the robot's self-collision model checks,
+including links of different arms. Zero keeps contact checks active.
+
+`plan_joint_path`, `plan_cartesian_path` and `check_joint_path` accept an optional
+`link_clearances` list. For example, to approach a table with the left fingers of an
+OpenArm v2, add this field to the request.
+
+```json5
+link_clearances: [
+  { link_name: "openarm_left_ee_link1", clearance_m: 0.005 },
+  { link_name: "openarm_left_ee_link2", clearance_m: 0.005 },
+]
+```
+
+The 5 mm setting is experimental. For a finger 10 mm above the table, the default
+OpenArm check requires 21 mm at a sampled goal. The example requires 6 mm there,
+including the same 1 mm sampling margin. A zero gap requirement still rejects a
+finger touching an occupied voxel.
+Other links and held objects keep the configured world clearance. The robot's self
+clearance, the backbone's guard and the shared map stay unchanged. Send the same list
+with `check_joint_path` to check the plan under the same conditions. An empty or omitted
+list uses the configured clearances. A plan or check validates entries for every
+requested arm and applies them to the arms it moves. If every arm stays at its start,
+`check_joint_path` applies the list to all requested arms.
+
+Use `describe_arms` to find the names of the requested arms' links. Name each link once. Send a
+finite distance of zero or more in meters. A Cartesian path with a nonempty list needs
+`avoid_collisions: true`. The node refuses invalid entries with `rejected`.
+
 ## A plan
 
 - `arms` holds one arm or each of them, each once. Each arm's path starts at its `start_joint_positions`, or, when
@@ -402,51 +432,42 @@ each attached object in `frame`, the link that carries it. In a simulation the n
   A sample of both arms samples each arm in turn, in `motion_planning_core`'s order (the section on frames), as MoveIt's
   `UnionConstraintSampler` samples a group, each arm's configurations checked with the
   arm sampled first at its sampled joints and the other arm at the last goal's, from the
-  start for the first: the whole state from a start that keeps `min_clearance_m`, as
+  start for the first: the whole state from a start that keeps every pair's clearance, as
   MoveIt checks it; from a start nearer than that, which the plan starts from as the
   start rule says, the first arm's turn its pairs without the other arm, and the second
   arm's turn its pairs with the first, so an arm that starts nearer than the clearance
   holds back no goal.
-- Every state of the path keeps `min_clearance_m` from the map, from the planning
-  scene's objects, and between each pair of the robot's own links that the self-collision
-  model checks; so does the path `execute_joint_path` runs from the plan's start, its
-  corners rounded as it rounds them. An object attached to a planned arm's grasp link
-  moves with its hand as the fingers do. It keeps the clearance from the map, the other
-  objects, the parts of the robot the plan does not move, an arm it does not move and the
-  body, and from the other planned arm and the objects it carries. Between an attached
-  object and the links of the arm that carries it, outside its touch links, the clearance
-  is 0: they keep out of contact. Objects one arm carries are never checked against each
+- The planner checks each pair's clearance along the path, including the rounded corners
+  that `execute_joint_path` runs from the plan's start. An object attached to a planned
+  arm's grasp link moves with its hand as the fingers do. It keeps the world clearance
+  from the map and stationary obstacles and the self clearance from the other planned arm
+  and the objects it carries. An attached object keeps out of contact with the links
+  on its own arm outside its touch links. Objects one arm carries are never checked against each
   other, as MoveIt checks no two bodies attached to one link. An object attached to the
   grasp link of an arm the plan does not move stands where that arm stands, and the
   planned arms keep the clearance from it but for that arm's grasp link and touch links.
   The link that carries an object and its touch links are never checked against it, and
   nor is a pair that `set_allowed_collision` allows. A mesh is checked by its triangles,
   and a link wholly inside a closed mesh collides with it. The planner checks states at
-  the plan's clearance, `min_clearance_m` plus 1 mm from the map and the objects, plus 2
-  mm between the robot's own links, and 2 mm between an attached object and the links of
-  the arm that carries it, and walks each motion by conservative advancement: a step
-  moves no point of the arm farther than the spare above that pair's clearance, and at
-  most 1.5 cm, so every state between two checked ones keeps `min_clearance_m`, or stays
-  out of contact where the clearance is 0. The messages of `unreachable` and `no_path`
-  name the plan's clearances in meters; `unreachable`'s also names, of the goal
-  configuration that falls short least, the pair it falls short against, two links, a
-  link or a carried object and the map or an object, or a carried object and a link, and
-  how far apart they stand. Every state of a planned path past its start keeps the plan's
-  clearance.
-- A start nearer than `min_clearance_m` to the map or to an object no arm holds is
-  refused with `start_in_collision`, as MoveIt's collision check, padded by the
-  clearance, refuses a start in collision; the message names the nearest such pair, how
-  far apart it stands, and says to move the arms clear first or to allow the pair with
-  `set_allowed_collision`. Any other start closer than the plan's clearance is valid
+  the plan's clearance, 1 mm above the applicable world clearance and 2 mm above the
+  self clearance or the zero clearance between an attached object and its arm.
+  Conservative advancement limits each step to the spare above each pair's clearance
+  and at most 1.5 cm of motion of any point. This keeps the required gap between
+  checked states, including when the requested gap is zero.
+  A failed check names the limiting pair, its distance and the plan's required clearance.
+  When every sampled goal falls short of clearance, `unreachable` reports the pair for
+  the candidate that falls short least.
+- A start nearer than its world clearance to the map or to an object no arm holds is
+  refused with `start_in_collision`. The message names the limiting pair, the distance
+  and the required clearance. Any other start closer than the plan's clearance is valid
   when, until that clearance is reached, none of its shortfalls, from the map and the
   objects, within the robot's own body, and between an attached object and the arm that
   carries it, grows at a checked
   state, each on its own, to the rounding of the arithmetic (1e-9 m); between two
-  checked states each comes at most half its distance nearer. The start sets each one's
-  floor: 0 from a start below the clearance asked of it, `min_clearance_m`, or 0 for an
-  attached object against its arm, and from one at or above it that clearance or the
-  start's distance less 0.2 mm (map and objects) or 0.4 mm (own body, and an attached
-  object against its arm), whichever is lower. Between two checked states each dips by
+  checked states each comes at most half its distance nearer. A start below the pair's
+  required clearance sets the floor at zero. Otherwise the floor is the smaller of the
+  required clearance and the start's distance less 0.2 mm (map and objects) or 0.4 mm
+  (own body, and an attached object against its arm). Between two checked states each dips by
   at most half its room, its farthest checked distance above that floor, so a start
   nearer than the clearance asked stays above half its distance, a start just above it
   comes at most 0.1 mm (map and objects) or 0.2 mm (own body) below it, an attached
@@ -614,13 +635,13 @@ serves its four members on the scene as it stands:
   frame's chain. Its allowed pairs stay through both.
 - `set_allowed_collision` lets an object, attached or not, touch links of the robot,
   other objects, or `"occupancy_map"`, the voxel map, or stops it. To set a held item
-  down on a table, a caller pairs the item with the table, and the table with the
-  gripper's links too where they come nearer to it than `clearance_m`: the table is an
-  object, which every link keeps that clearance from.
+  down on a table, pair the item with the table. A gripper link that comes close to
+  the table can use a smaller `link_clearances` entry. For contact, pair that link
+  with the table too. A robot link cannot be paired directly with the voxel map.
 - `get_planning_scene` answers the objects no link carries, in the robot frame, and the
   attached objects, each in its grasp link's frame, each list in the order of the ids; each allowed
-  pair once, its names in order, the pairs in the order of their names; `clearance_m`,
-  which is `min_clearance_m`; and `voxel_size_m`.
+  pair once, its names in order, the pairs in the order of their names. The response
+  includes the configured `world_clearance_m`, `self_clearance_m` and `voxel_size_m`.
 
 | Refusal | When |
 |---|---|
@@ -743,19 +764,14 @@ sampling, which departs too, is in "The robot".
   and bounds no ray by a range. Here the map inserts the labeled points by the rules of
   MoveIt's point cloud updater (`occupancy_map`'s README): every pixel is read, each
   voxel takes one update per frame, and a ray past `max_range_m` clears up to that range.
-- Clearance: MoveIt checks contact alone by default (`CollisionEnv` padding 0.0), and
-  pads links against the world only (`pad_self_collisions` false). Here every state keeps
-  `min_clearance_m` from the map, the objects, an object an arm the plan does
-  not move holds among them, which MoveIt checks as that arm's attached body unpadded,
-  and between each pair of links the self-collision model checks, the two arms' and an
-  object one arm carries against the other arm and its objects included, and a checked
-  state 1 mm more from the map and the objects and 2 mm more between the robot's own
-  links. Between an attached object and the links of the arm that carries it, outside its
-  touch links, the clearance is 0: they keep out of contact, 2 mm apart at a checked
-  state, where MoveIt checks an attached object against the robot unpadded. MoveIt pads
+- MoveIt checks contact alone by default (`default_robot_padding` 0.0, moveit2 2.15.2
+  `planning_scene_monitor.cpp:1672`) and pads links against the world only
+  (`pad_self_collisions` false, `collision_common.hpp:157`). The node defaults to zero
+  for both clearances. It adds 1 mm at checked states for world pairs and 2 mm for
+  self pairs to bound motion between states. MoveIt pads
   no object an arm holds, since it pads only links with collision geometry and the grasp
   point has none, which it pads by 0 (moveit2 2.15.2 collision_env.cpp:127-133 and
-  :166-176, collision_env_fcl.cpp:195-196): here a held object keeps `min_clearance_m`
+  :166-176, collision_env_fcl.cpp:195-196): here a held object keeps `world_clearance_m`
   from the map and the objects. MoveIt pads a link's mesh along its vertex normals
   (geometric_shapes 2.3.4 shapes.cpp:402-404), so a face beside a right-angled edge moves
   out 2.8 cm at a 4 cm padding; here the clearance holds all round. MoveIt checks the
@@ -765,10 +781,10 @@ sampling, which departs too, is in "The robot".
 - Motion check: MoveIt's OMPL checks the states of a motion 0.01 of the state space's
   extent apart (`longest_valid_segment_fraction`, moveit2 2.15.2
   `ModelBasedPlanningContext`) and nothing between them. Here every state between two
-  checked ones keeps `min_clearance_m`, the steps at most 1.5 cm of any point.
+  checked ones keeps each pair's clearance, the steps at most 1.5 cm of any point.
 - The start: MoveIt refuses a start in collision (`START_STATE_IN_COLLISION`,
   `CheckStartStateCollision`), its links padded against the world, and plans from any
-  other. Here a start in contact, or nearer than `min_clearance_m` to the map or an object,
+  other. Here a start in contact, or nearer than its world clearance to the map or an object,
   fails `start_in_collision`, and a start nearer than the plan's clearance within the
   robot's own body, which MoveIt does not pad, plans by the start rule above: between
   checked states it comes at most half its distance nearer.
@@ -804,7 +820,7 @@ sampling, which departs too, is in "The robot".
 | `rejected` | The request names no arm, an arm twice, an arm, joint or link the named arms do not have, a name twice in one list of constraints, or a number outside its range; a record names an empty frame, or an orientation whose squared norm lies 0.01 or more from 1, or the tree places it past the finite numbers; an arm's constraints mix joint and pose constraints, or its position and orientation constraints name more than one of its links; or a check's arms hold different numbers of waypoints. The message names what to send. |
 | `unknown_frame`, `no_chain`, `extrapolation`, `broken_tree` | The robot's tree cannot place a constraint or a waypoint at its timestamp, or an object of the planning scene in the robot frame; the message names the cause, after the objects by their ids for objects of the planning scene. |
 | `precondition_failed` | The camera is linked and the map has taken in no depth frame since the node started or the map was cleared, the message naming what the map waits on; or no joint positions have been measured; or a plan's start lies outside a joint limit by more than `start_tolerance_rad`, the message naming the joint. |
-| `start_in_collision` | A plan's start touches the map, an object of the planning scene or the robot's own body, or stands nearer than `min_clearance_m` to the map or an object no arm holds; the message names the pair, how far apart it stands, and what to do. |
+| `start_in_collision` | A plan's start touches the map, an object of the planning scene or the robot's own body, or stands nearer than its world clearance to the map or an object no arm holds. The message names the pair, how far apart it stands, and what to do. |
 | `unreachable` | No configuration meets the goal before sampling ends or within the time allowed. A pose search ends after 48 empty samples per attempt. A candidate for the last arm or a rejection on any arm restores MoveIt's usual 1000 limit less the goals found so far. For a plan of both arms, the message names the first arm that met its goal in no sample. If every candidate came nearer than the plan's clearance, the message gives the count and the nearest pair for the candidate that fell short least. The message says so when the deadline ended the sampling, and that more time may find a goal. |
 | `no_path` | The planner finds no path within the time and the iterations allowed, or the start rule leaves no motion from the start; a planned waypoint falls short of the plan's clearance, or a corner's rounding does however near it the added waypoints lie; the planned path fails its check, simplified and as planned; the time allowed ends before the plan answers; or a start or a goal breaks a path orientation, or no configuration that meets the goal keeps them. The message names the plan's clearance where it falls short, and the link where a path orientation breaks. |
 | `timeout` | A check has a walk of a run or an arc left at 10 s. |
@@ -814,10 +830,16 @@ sampling, which departs too, is in "The robot".
 
 See `peppy.json5` for the commented list. Every parameter but `cache_window_s` (10 s by
 default), `occupancy_map_rate_hz` (1.0), `unseen_space` ("free"), `known_free_joint_paths`
-and `known_free_boxes` (none), `free_above_seen_m` and `top_under_view_m` (0) is required,
-and the launcher sets each one. `min_clearance_m` stands at or above the backbone's
-`d_safe_m`, so the backbone's guard does not slow the arm on a planned path. A
-parameter outside its range stops the node with a message that names it.
+and `known_free_boxes` (none), `free_above_seen_m`, `top_under_view_m`, `world_clearance_m`
+and `self_clearance_m` (0) is required. A parameter outside its range stops the node
+with a message that names it.
+
+The SO-101 launcher uses the zero defaults. OpenArm sets both clearances to 20 mm.
+The world gap leaves room for tracking error, measured at up to 2.9 mm between corners
+at full speed on physical OpenArm v2. All three
+[physical cube-to-bowl runs](https://github.com/Peppy-bot/launchers-hub/commit/31af3dad6dd8fb3cbd5857786cae3a9a5025550b)
+at 20 mm completed. The self clearance matches the backbone's
+`d_safe_m`, below which its guard limits the closing speed.
 
 The node reads `identity` (`robot_identity:v1`) from the robot's initializer, `limb_state`
 from the backbone, `transforms` from every publisher of the robot's tree (the initializer

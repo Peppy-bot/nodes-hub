@@ -34,8 +34,8 @@ use tracing::info;
 use workspace_core::Camera;
 use workspace_core::design::{Positions, PositionsError, SurfaceHeight, ViewCheck};
 
-use crate::placement::{NODE_STOPS, place_until};
 use crate::workspace::{CameraGeometryError, PerceptionCamera, Workspace, depth_from_wire};
+use arm_control_core::placement::{NODE_STOPS, place_until};
 
 /// How long a request waits for each of the camera's answers: short, so a
 /// camera that does not answer leaves the caller's deadline room for the
@@ -195,7 +195,7 @@ fn placed_points(
     let frame = placer.frame_of(request.frame.as_deref());
     let stamped =
         Stamped::parse(frame, request.timestamp, points).map_err(|e| rejected(e.to_string()))?;
-    place_until(stopped, placer, &stamped)
+    place_until(stopped.cancelled(), placer, &stamped)
         .ok_or_else(|| Failure::new(FailureKind::AttemptFailed, NODE_STOPS))?
         .map_err(|e| {
             let unplaced = Unplaced::of("the points", &e);

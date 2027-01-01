@@ -212,7 +212,7 @@ stages, each contractive with respect to the last:
    projection decide on. The clip stage still probes the model live - its job
    is to check configurations no snapshot can anticipate - and every query in
    the governor goes through one placement-explicit door
-   (`governor/model.rs`): each call takes the whole configuration, so a read
+   (`arm_control_core/src/governor/model.rs`): each call takes the whole configuration, so a read
    at a stale finger placement is unrepresentable, not merely avoided.
 4. **Limit (tripwire).** `MeasuredTripwire`, defense in depth against tracking
    error: latched with hysteresis on the *measured* clearance, it holds
@@ -441,7 +441,7 @@ goal the coordinator has not taken, as it ends the goals queued for an arm.
 
 From then on, the named arms' commands hold where they stand, their slots
 claimed, while the path is judged beside the coordination loop
-(`path_checks.rs`) from where each named arm measures when the coordinator
+(`arm_control_core/src/path_checks.rs`) from where each named arm measures when the coordinator
 takes the goal, clamped into its joint limits, against the guard as the
 governor holds it and the other limbs where they stand then. A long path
 takes the judgment many control ticks, and the loop ticks on meanwhile. The
@@ -451,7 +451,7 @@ path fails, running none of it:
   the path within 60 s, the message giving the time they take (`the joint
   velocity and acceleration caps take 80.0 s to run this path, past the 60 s
   a move may take; split it into paths of fewer waypoints`);
-- with `unreachable` when the path checker (`governor::PathChecker`), which
+- with `unreachable` when the path checker (`arm_control_core`’s path checker), which
   walks the whole path from its start on a copy of the governor's collision
   model, the named arms where the path puts them and the other limbs where
   they stand, each probe against the floor the guard holds a step at from
@@ -786,42 +786,27 @@ The robot's own body is not checked for hiding a point from the camera.
 
 ## Module map
 
+The two planners, joint paths, gripper and posture moves, collision governor,
+follower windows and coordination loop run in
+[`arm_control_core`](https://github.com/Peppy-bot/public-peppy-libs/tree/main/arm_control_core).
+The node supplies the generated endpoints and the clock.
+
 | Module | Owns | Why it lives here |
 |---|---|---|
 | `main.rs` | tracing, then the node runtime running `setup`, and the exit with the fault that ended the node | all node logic lives in the library, so the integration tests boot the same entry point |
 | `node.rs` | bringup: params in `setup`, then, once the robot's initializer names the model, models, channels, task supervision | first task exit is fatal; the daemon restarts a clean process |
 | `identity.rs` | the model the robot's initializer names, held to this backbone's arms, then the digest of the description it serves, held to the one this backbone was built with | the backbone runs only a model it drives, from the description it was built with |
 | `startup.rs` | the robot_initializer gate | nothing streams before the robot is ready; the servers start at the first fleet listing (`control_core::halt::serve_once_listed`, in `node.rs`) |
-| `fleet.rs` | control_core's follow of robot_leases' `changes` and its `check_move` confirm on this node's `fleet` target, the counted changes of the fleet hold that the coordinator acts on, and the take of a goal by the hold | the gate, its follow and its confirm are control_core's, shared with every backbone; the node counts the changes its loop acts on |
-| `streams.rs` | every subscription + parse-at-the-boundary types (`GripperCommand`, `ArmState`, `GripperState`) | one receive policy (`follow_both`); a malformed message is dropped with a reason, never driven; a leader's command is taken under its turn, a follower's state while the backbone has its write access |
-| `upstream.rs` | `UpstreamMode` (which upstream slot kind is followed, and the refusal of a writer of the other kind) + `Upstream` (the parsed joint or pose command) | one command authority per arm is unrepresentable, not checked per tick |
-| `publish.rs` | every publisher (`Publishers`), one build/publish/log path | peppy vocabulary: a publisher on a slot; "wire" means the transport encoding only |
-| `coordinator.rs` | the tick, each gripper's target and chase, the upstream relay | IO orchestration; its seam with the safety core is exactly one `govern_along` call, which is why the governor is not folded into it |
-| `gripper_move.rs` | gripper move execution: a `move_gripper` goal, or the close of a gripper for a `move_to_home` goal, admitted into a free arm, the effort cap it relays, the terminal it gets once the jaws stand still, its settle timeout passes or its travel timeout runs out, and the end of its goal or the report to its posture goal | the gripper analog of `planner.rs` + `settle.rs`; the coordinator drives it each tick |
-| `liveness.rs` | follower admission (`Live` / `Reanchor` / `Stale`) against the window `follower_stale_timeout_s` gives | delivery policy for the coordinator, independent of any message type |
-| `goal_queue.rs` | the goals of a limb that wait for the loop, and what a goal's caller cancels (`Cancellable`), over every action's generated goal | the loop hears a cancel between its steps, whichever action's goal it ends |
-| `planner.rs` | per-arm mode machine (Follow / joint move / Cartesian move / share of an `execute_joint_path` path) -> one rate-limited candidate + the stream-tick Jacobian | knows one arm only, but for the path its share follows; never the collision model |
-| `planner/path.rs` | the shares of an `execute_joint_path` path: its start on the arms it names (`start_path`), its judgment (`judge_path`, `resume_judged_path`), the pace a committed step plays its clock at, one pace for the two clocks of a path of both arms (`commit_both`) | reaches the collision model only through the `PathGuard` `judge_path` is handed |
-| `planner/sent_commands.rs` | the setpoints an arm was sent over the last 0.1 s with their send times, and which of them was in force when the arm measured itself | the contact check compares what was measured and commanded at one time |
-| `planner/stream_smoothing.rs` | the smoothing of a streamed pose's steps: one Butterworth per joint at MoveIt Servo's default cutoff for the control period | a smoother can overshoot its input, so the planner holds its output to the velocity limit |
-| `path_checks.rs` | the judgments of `execute_joint_path` paths on a blocking thread, and the resumption of their shares on the tick each judgment comes | the loop never waits on a judgment |
-| `settle.rs` | `Settle`, `PoseTolerance` (the slack a Cartesian move settles within), `ContactGap` (the gap a goal names for a contact), the verdict an arm move gets on each tick, and how far a joint target or a grasp point still stands from its target | one rule for the joint move, the joint path and the Cartesian move |
-| `governor/mod.rs` | `GovState`, the pipeline, the runtime controls, disposition and readout | the only mutable resource is the collision model |
-| `governor/sense.rs` | the pre-projection model read (`Sensed`) | limiters and the projection decide on one snapshot |
-| `governor/model.rs` | `ConfiguredModel`, the only door to the collision model | every query takes the whole configuration; stale-placement reads are unrepresentable |
-| `governor/limiters/` | the `Limiter` trait, one module per limiter, and `allowance.rs` (the `Allowance`/`Limits` currency they speak) | everything expressible as a per-DOF fraction lives together |
-| `governor/path_check.rs` | `PathChecker`, a joint path walked against the step floor before the move starts on a copy of the governor's collision model, and `GuardAt`, the guard it is walked against | the floor scan's resolution and floor, over a whole path |
-| `governor/barrier.rs` | the projection and the floor scan | the two stages that are not per-DOF fractions |
-| `actions/` | the actions and services a caller reaches: move goal admission (validate + claim), the posture and `execute_joint_path` goals run to their one result, and the stop and plan-check services that ask the coordinator; each action's goal fields are parsed off the wire in its module, the times and tolerances every move goal names by control_core's `MoveSeconds` and `PositiveFinite::parse_field` | execution belongs to the planner/coordinator that owns the state |
-| `failure.rs` | the failure kinds of the moves and of `check_arm_move`, each given to every generated member, control_core's failure of a command the robot's tree cannot place in those kinds (`TargetFailure`), whose kind of a placement reaches the members that place a frame, the refusals of a busy limb, and the failure of a follower that stopped reporting | one failure crosses from a posture share to its posture goal; a placement's kind reaches no member that places nothing |
-| `placement.rs` | the wait of a handler for the place of a value in the robot's tree, which ends as the node stops (`place_until`) | one wait for the moves, the plan check and the workspace checks |
+| `fleet.rs` | follow the fleet and confirm the halt state on the generated target | the coordinator counts hold changes and applies them to goals |
+| `streams.rs` | receive measurements and commands | listeners check writer turns and pass parsed values to the coordinator |
+| `upstream.rs` | select the joint or pose stream | refuse writers of the other kind at link time |
+| `clock.rs` | bind the instance clock | planners and leader windows use the same time as the loop |
+| `publish.rs` | publish setpoints, measured states, transforms and proximity | implements the coordinator's `ArmPort` using the node's generated publishers |
+| `actions/` | expose move, plan check and stop endpoints | `arm_control_core` admits and executes the moves |
+| `goals.rs` and `failure.rs` | deliver cancellations, results and failures | each generated action has its own types |
 | `workspace.rs` | the OpenArm's part of the workspace answer from the design: its arms as `workspace_core`'s reach rule asks them, the perception camera, the per-height reach memo it keeps, the parsing of the camera's geometry; `workspace_core::design` parses the request and composes the answer | pure: no messaging, so every answer is unit-tested without a node |
-| `transforms.rs` | `JointTransforms`: the transform of every arm and finger joint at a snapshot's joints and openings, from the description, and the start of every transform | the publisher of a measured joint is the node that measures it; the fixed joints are the initializer's |
 | `workspace_service.rs` | the two workspace services and the read of the linked camera's geometry | the thin edge between the generated handlers and `workspace.rs` |
-| `types.rs` | the limb tables, every arm's joints in one vector | shared primitives; `ArmId` and `PerArm` come from `robot_description`, `ARM_DOF` and `JointVec` from `srs_model` |
 | `follow.rs` | the followers of the `other_transforms` link, which take each message of `transforms` and `static_transforms` of the other publishers into the robot's tree | the tree is `control_core::robot_tree`'s; each topic's message converts to frame_tree's field for field |
-| `robot.rs` | the robot this node is built for (`ARMS` arms of `ARM_DOF` joints, each arm's and gripper's name, `LIMBS`), a request's arm or gripper by name, the postures of a named state | a model of another shape ends the node, naming the models of this shape |
-| `arm_order.rs` | `ArmOrder`, the arms a request names in its order, on `control_core::requested_arms` | one reading of a request's `arms` for `execute_joint_path` |
 
 ## Parameters and links
 
@@ -894,15 +879,18 @@ peppy node add /path/to/nodes-hub/openarm/backbone -sb
 # Launch the whole stack (sim shown):
 peppy stack launch openarm_simulation --with mujoco
 
-# Unit tests run directly; both hardware generations' models are exercised:
-cargo test
+# Run the node tests and harnesses for both OpenArm generations.
+cargo test --locked
 ```
 
 ## Performance
 
-Two hand-run reports ship with the suite:
+Run the planner, collision and move tests with `cargo test --locked` in
+[`arm_control_core`](https://github.com/Peppy-bot/public-peppy-libs/tree/main/arm_control_core).
+
+Two hand-run reports ship with the library suite:
 `governor_tick_timing_report` (what a tick costs) and `control_rate_sweep`
-(whether a faster loop is affordable), both
+(whether a faster loop is affordable). In `arm_control_core` run
 `cargo test --release <name> -- --ignored --nocapture`. Numbers below are the
 **Jetson** (aarch64). One distance or gradient query ~170 us there; the speed 
 limiters ~0.1 us; a disabled-governor tick 0.1 us, because the model is never 
