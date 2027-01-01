@@ -200,7 +200,7 @@ impl Rig {
             .map_or_else(|| self.now(), |(_, stamp)| stamp)
     }
 
-    pub async fn limbs(&mut self) -> peppygen::Result<()> {
+    async fn limbs(&mut self) -> peppygen::Result<()> {
         macro_rules! report {
             ($limb:ident, $topic:ident, $message:ident) => {{
                 self.$limb.$topic.publish(&$message).await?;
@@ -335,7 +335,7 @@ impl Rig {
         self.tick().await
     }
 
-    pub async fn tick(&mut self) -> peppygen::Result<drive_states::Message> {
+    async fn tick(&mut self) -> peppygen::Result<drive_states::Message> {
         self.now_ns += STEP_NS;
         let timestamp = self.now();
         self.base

@@ -209,7 +209,7 @@ impl State {
         self.writers().any(|w| w.followed.streaming(now))
     }
 
-    fn drive(&mut self, now: Instant, ns: i64) -> Result<(), BaseFailure> {
+    fn drive(&mut self, now: Instant, ns: i64, driving: bool) -> Result<(), BaseFailure> {
         if self.following(now) {
             return Err(limb_streaming());
         }
@@ -222,7 +222,12 @@ impl State {
         let posture = self
             .posture(now, ns)
             .map_err(|f| BaseFailure::new(BaseKind::ResourceUnavailable, f.message))?;
-        if !self.lift.at_rest(ns) || !posture.still || !posture.within {
+        let settled = if driving {
+            self.lift.holding(ns)
+        } else {
+            self.lift.at_rest(ns) && posture.still
+        };
+        if !settled || !posture.within {
             return Err(BaseFailure::new(
                 BaseKind::PreconditionFailed,
                 "call robot.move_to_home and wait for the arms and lift to settle before driving",
@@ -302,7 +307,9 @@ impl Motion {
 
     fn update_drive_hold(&self, s: &mut State) {
         let result = match clock::now_ns() {
-            Some(ns) if s.resets == self.clock.steps_back() => s.drive(self.clock.monotonic(), ns),
+            Some(ns) if s.resets == self.clock.steps_back() => {
+                s.drive(self.clock.monotonic(), ns, self.fleet.base.driving())
+            }
             _ => Err(BaseFailure::new(
                 BaseKind::ResourceUnavailable,
                 stale().message,
@@ -383,9 +390,9 @@ impl Motion {
         }
         let base = &self.fleet.base;
         if claim {
-            base.hold_for_part(&self.base_slot, ns)
+            base.hold_for_part(&self.base_slot, clock::now_ns)
         } else {
-            base.check_for_part(&self.base_slot, ns)
+            base.check_for_part(&self.base_slot, clock::now_ns)
         }
         .map_err(|f| {
             ArmFailure::new(
@@ -467,7 +474,7 @@ impl Motion {
                 ));
             }
             // The arm coordinator cancels goals on a fleet hold.
-            if let Err(failure) = self.fleet.base.check_held(ns)
+            if let Err(failure) = self.fleet.base.check_held(clock::now_ns)
                 && !self.fleet.base.gate().holds()
             {
                 return Err(match failure.kind {
@@ -485,7 +492,14 @@ impl Motion {
 
     pub fn observe(&self, state: LiftState, ns: i64) -> bool {
         let mut s = lock_ignoring_poison(&self.state);
-        s.resets == self.clock.steps_back() && s.lift.observe(state, ns)
+        if s.resets != self.clock.steps_back() || !s.lift.observe(state, ns) {
+            return false;
+        }
+        // A second measurement can arrive before the next control tick.
+        if self.fleet.base.driving() && !s.lift.holding(ns) {
+            self.update_drive_hold(&mut s);
+        }
+        true
     }
 
     pub fn lost_lift(&self) {
@@ -532,7 +546,7 @@ impl Motion {
         let halts = self.fleet.interruptions.subscribe();
         self.fleet
             .base
-            .hold_for_part(&self.base_slot, ns)
+            .hold_for_part(&self.base_slot, clock::now_ns)
             .map_err(lift_refusal)?;
         if let Err(f) = s.stowed(now, ns).and_then(|()| s.lift.start(fields, ns)) {
             self.update_drive_hold(&mut s);
@@ -583,7 +597,7 @@ impl Motion {
                     .or_else(|| self.fleet.base.gate().state().hold_reason())
                 {
                     Signal::Cancel(reason)
-                } else if let Err(f) = self.fleet.base.check_held(ns) {
+                } else if let Err(f) = self.fleet.base.check_held(clock::now_ns) {
                     Signal::Fail(lift_refusal(f))
                 } else if let Err(f) = s.stowed(now, ns) {
                     Signal::Fail(f)

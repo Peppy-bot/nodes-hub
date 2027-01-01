@@ -16,7 +16,7 @@ endpoint, stops or loses write access.
 
 | Group | Conditions |
 | --- | --- |
-| Base | Wait for the lift and arms to settle. Keep both arms and grippers inside the footprint from `describe_base`. |
+| Base | Wait for the lift and arms to settle. During travel, the lift must stay within 1 mm of its hold and both arms and grippers must stay inside the footprint from `describe_base`. |
 | Lift | Stop driving, wait for the wheels to rest and settle both arms at Peppy home. Keep the grippers inside the footprint. They keep their grip. |
 | Arms and grippers | Wait for the wheels and lift to rest. Both sides can work together. |
 

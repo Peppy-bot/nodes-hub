@@ -333,6 +333,8 @@ async fn drive_goal_excludes_the_lift_and_stops_at_the_wheels() -> peppygen::Res
             .all(|v| *v > 0.)
     );
     assert_eq!(rig.stop().await?, ["base"]);
+    // Losing the lift hold during braking must preserve the stop result.
+    rig.position = 0.0011;
     rig.advance(5).await?;
     assert_eq!(
         command_at!(rig.base.joint_setpoints, rig.now()).velocities,
@@ -341,6 +343,59 @@ async fn drive_goal_excludes_the_lift_and_stops_at_the_wheels() -> peppygen::Res
     let result = goal.get_result(BUDGET).await?.outcome;
     assert!(
         matches!(&result, drive_base::ResultOutcome::Cancelled {reason,..} if reason=="stopped: operator"),
+        "{result:?}"
+    );
+    rig.harness.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn driving_tolerates_vibration_but_stops_on_lift_drift() -> peppygen::Result<()> {
+    let mut rig = Rig::start(0.1).await?;
+    let goal = rig.drive().await?;
+    assert!(goal.accepted, "{:?}", goal.refusal);
+    // Five 100 Hz reports span one 20 Hz wheel command.
+    const WHEEL_STEP: usize = 5;
+    // The same server queues the accepted goal before answering another request.
+    assert_eq!(
+        rig.drive().await?.refusal.unwrap().kind,
+        drive_base::FailureKind::PreconditionFailed
+    );
+    rig.advance(WHEEL_STEP).await?;
+    assert!(
+        command_at!(rig.base.joint_setpoints, rig.now())
+            .velocities
+            .iter()
+            .all(|v| *v > 0.)
+    );
+
+    // Waldo reports a brief carriage and wrist vibration as the wheels accelerate.
+    rig.left_velocity = 0.0266;
+    rig.position += 0.000108;
+    rig.report_lift(0.011856).await?;
+    for _ in 0..WHEEL_STEP {
+        rig.step_without_lift().await?;
+    }
+    assert!(
+        command_at!(rig.base.joint_setpoints, rig.now())
+            .velocities
+            .iter()
+            .all(|v| *v > 0.)
+    );
+    rig.left_velocity = 0.;
+    // A single out-of-band report must stop the drive even if the next
+    // report returns to the hold before the wheels take another command.
+    rig.position = 0.1011;
+    rig.step().await?;
+    rig.position = 0.1;
+    rig.advance(WHEEL_STEP - 1).await?;
+    assert_eq!(
+        command_at!(rig.base.joint_setpoints, rig.now()).velocities,
+        [0.; 2]
+    );
+    let result = goal.get_result(BUDGET).await?.outcome;
+    assert!(
+        matches!(&result, drive_base::ResultOutcome::Failed(f)
+            if f.kind == drive_base::FailureKind::PreconditionFailed),
         "{result:?}"
     );
     rig.harness.shutdown().await
