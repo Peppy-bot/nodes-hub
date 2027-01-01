@@ -77,14 +77,52 @@ impl Rig {
         Ok(())
     }
 
+    async fn wait_for_wrist_motion(
+        &mut self,
+        moved: impl Fn(f64, f64) -> bool,
+    ) -> peppygen::Result<()> {
+        timeout(BUDGET, async {
+            loop {
+                let drive = self.step().await?;
+                let at = self.now();
+                let left = command_at!(self.left_arm.joint_setpoints, at);
+                let right = command_at!(self.right_arm.joint_setpoints, at);
+                if moved(
+                    left.positions[6] - self.left[6],
+                    right.positions[6] - self.right[6],
+                ) {
+                    assert_eq!(drive.follow_state, "follower_goal");
+                    return Ok(());
+                }
+            }
+        })
+        .await
+        .expect("commanded wrist motion")
+    }
+
+    async fn move_gripper(
+        &self,
+        request: &move_gripper::GoalRequestData,
+    ) -> peppygen::Result<move_gripper::GoalHandle> {
+        let send =
+            || move_gripper::send_goal(&self.harness, request, DEFAULT_FEEDBACK_BOUND, BUDGET);
+        let goal = send().await?;
+        assert!(goal.accepted, "{:?}", goal.refusal);
+        // This server enqueues the accepted goal before answering the next request.
+        assert_eq!(
+            send().await?.refusal.expect("gripper busy").kind,
+            move_gripper::FailureKind::PreconditionFailed
+        );
+        Ok(goal)
+    }
+
     async fn start_arm_move(&mut self) -> peppygen::Result<move_arm_joints::GoalHandle> {
         let request = arm("left_arm", self.left);
         let goal =
             move_arm_joints::send_goal(&self.harness, &request, DEFAULT_FEEDBACK_BOUND, BUDGET)
                 .await?;
         assert!(goal.accepted, "{:?}", goal.refusal);
-        self.advance(5).await?;
-        assert!(command_at!(self.left_arm.joint_setpoints, self.now()).positions[6] > self.left[6]);
+        self.wait_for_wrist_motion(|left, _| left > 0.).await?;
         Ok(goal)
     }
 
@@ -136,7 +174,7 @@ async fn base_only_model_is_refused_with_the_supported_model() -> peppygen::Resu
 async fn controller_free_start_reports_all_parts_and_refuses_incompatible_pose_writer()
 -> peppygen::Result<()> {
     let mut rig = Rig::start(0.2).await?;
-    let drive = rig.step().await?;
+    let drive = rig.ready().await?;
     assert!(rig.harness.devices.drive_link.writer().is_none());
     assert_eq!(drive.follow_state, "following");
     assert!(drive.parts_within_footprint);
@@ -482,16 +520,13 @@ async fn both_arms_and_a_gripper_move_together_and_share_one_stop() -> peppygen:
     let (left, right, grip) = tokio::try_join!(
         move_arm_joints::send_goal(&rig.harness, &left, DEFAULT_FEEDBACK_BOUND, BUDGET),
         move_arm_joints::send_goal(&rig.harness, &right, DEFAULT_FEEDBACK_BOUND, BUDGET),
-        move_gripper::send_goal(&rig.harness, &grip, DEFAULT_FEEDBACK_BOUND, BUDGET),
+        rig.move_gripper(&grip),
     )?;
     assert!(left.accepted, "{:?}", left.refusal);
     assert!(right.accepted, "{:?}", right.refusal);
-    assert!(grip.accepted, "{:?}", grip.refusal);
-    assert_eq!(rig.advance(10).await?.follow_state, "follower_goal");
-    let at = rig.now();
-    assert!(command_at!(rig.left_arm.joint_setpoints, at).positions[6] > rig.left[6]);
-    assert!(command_at!(rig.right_arm.joint_setpoints, at).positions[6] > rig.right[6]);
-    assert!(command_at!(rig.left_gripper.gripper_setpoints, at).opening > 0.25);
+    rig.wait_for_wrist_motion(|left, right| left > 0. && right > 0.)
+        .await?;
+    assert!(command_at!(rig.left_gripper.gripper_setpoints, rig.now()).opening > 0.25);
     assert_eq!(
         rig.move_lift(0.2).await?.refusal.unwrap().kind,
         move_lift::FailureKind::PreconditionFailed
@@ -588,7 +623,7 @@ async fn resetting_the_clock_prevents_replay_of_the_lift_trajectory_and_drive_co
         "{result:?}"
     );
     rig.position = 0.125;
-    let after = rig.advance(10).await?;
+    let after = rig.ready().await?;
     assert_ne!(before.motion_epoch, after.motion_epoch);
     assert_eq!(rig.commanded, rig.position);
     assert_eq!(after.follow_state, "following");
@@ -634,7 +669,7 @@ async fn wheels_and_lift_reporting_without_limbs_do_not_authorize_motion() -> pe
         rig.drive().await?.refusal.unwrap().kind,
         drive_base::FailureKind::ResourceUnavailable
     );
-    assert!(rig.advance(20).await?.parts_within_footprint);
+    rig.ready().await?;
     rig.harness.shutdown().await
 }
 
@@ -730,8 +765,7 @@ async fn cancelling_between_ticks_holds_the_arm_despite_a_setpoint_during_its_mo
     let goal =
         move_arm_joints::send_goal(&rig.harness, &request, DEFAULT_FEEDBACK_BOUND, BUDGET).await?;
     assert!(goal.accepted, "{:?}", goal.refusal);
-    rig.advance(5).await?;
-    assert!(command_at!(rig.left_arm.joint_setpoints, rig.now()).positions[6] < rig.left[6]);
+    rig.wait_for_wrist_motion(|left, _| left < 0.).await?;
 
     let _writer = send_held_arm_command(&rig).await?;
     goal.cancel_goal(BUDGET).await?;
@@ -753,9 +787,7 @@ async fn manual_arm_control_excludes_both_lift_and_drive() -> peppygen::Result<(
     let mut rig = Rig::start(0.).await?;
     let writer = send_arm_command(&rig).await?;
     rig.await_leader_stream().await?;
-    let state = rig.advance(5).await?;
-    assert_eq!(state.follow_state, "follower_goal");
-    assert!(command_at!(rig.left_arm.joint_setpoints, rig.now()).positions[6] > rig.left[6]);
+    rig.wait_for_wrist_motion(|left, _| left > 0.).await?;
     assert_eq!(
         rig.move_lift(0.2).await?.refusal.unwrap().kind,
         move_lift::FailureKind::LeaderStreaming
@@ -765,7 +797,7 @@ async fn manual_arm_control_excludes_both_lift_and_drive() -> peppygen::Result<(
         drive_base::FailureKind::LeaderStreaming
     );
     writer.stop().await?;
-    assert_eq!(rig.advance(5).await?.follow_state, "following");
+    rig.ready().await?;
     rig.harness.shutdown().await
 }
 
@@ -805,9 +837,7 @@ async fn lifting_and_stopping_preserve_a_grippers_closing_command_and_effort()
         max_effort: Some(1.5),
         settle_timeout_s: 1.,
     };
-    let grip =
-        move_gripper::send_goal(&rig.harness, &squeeze, DEFAULT_FEEDBACK_BOUND, BUDGET).await?;
-    assert!(grip.accepted, "{:?}", grip.refusal);
+    let grip = rig.move_gripper(&squeeze).await?;
     rig.advance(10).await?;
     let closing = command_at!(rig.left_gripper.gripper_setpoints, rig.now());
     assert_eq!((closing.opening, closing.max_effort), (0., 1.5));
@@ -829,9 +859,7 @@ async fn lifting_and_stopping_preserve_a_grippers_closing_command_and_effort()
         opening: 1.,
         ..squeeze
     };
-    let release =
-        move_gripper::send_goal(&rig.harness, &open, DEFAULT_FEEDBACK_BOUND, BUDGET).await?;
-    assert!(release.accepted, "{:?}", release.refusal);
+    let _release = rig.move_gripper(&open).await?;
     rig.advance(5).await?;
     timeout(BUDGET, async {
         loop {
@@ -886,14 +914,7 @@ async fn arm_motion_fails_when_only_the_lift_falls_silent() -> peppygen::Result<
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn arm_motion_fails_when_the_lift_starts_moving() -> peppygen::Result<()> {
     let mut rig = Rig::start(0.1).await?;
-    let grip = move_gripper::send_goal(
-        &rig.harness,
-        &open_left_gripper(),
-        DEFAULT_FEEDBACK_BOUND,
-        BUDGET,
-    )
-    .await?;
-    assert!(grip.accepted, "{:?}", grip.refusal);
+    let grip = rig.move_gripper(&open_left_gripper()).await?;
     let goal = rig.start_arm_move().await?;
     assert!(command_at!(rig.left_gripper.gripper_setpoints, rig.now()).opening > 0.25);
     for _ in 0..5 {

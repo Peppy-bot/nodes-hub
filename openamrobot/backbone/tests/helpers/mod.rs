@@ -122,7 +122,7 @@ pub struct Rig {
 impl Rig {
     pub async fn start(position: f64) -> peppygen::Result<Self> {
         let mut rig = Self::idle(position).await?;
-        rig.advance(20).await?;
+        rig.ready().await?;
         Ok(rig)
     }
 
@@ -375,16 +375,29 @@ impl Rig {
         self.harness.clock.tick(self.now_ns).await
     }
 
+    pub async fn ready(&mut self) -> peppygen::Result<drive_states::Message> {
+        // Start drive requests on a 20 Hz wheel boundary.
+        self.step_until(
+            "all limbs contained and the base following",
+            |rig, state| {
+                rig.now_ns.is_multiple_of(50_000_000)
+                    && state.parts_within_footprint
+                    && state.follow_state == "following"
+            },
+        )
+        .await
+    }
+
     pub async fn step_until(
         &mut self,
         expected: &str,
         reached: impl Fn(&Self, &drive_states::Message) -> bool,
-    ) -> peppygen::Result<()> {
+    ) -> peppygen::Result<drive_states::Message> {
         timeout(BUDGET, async {
             loop {
                 let state = self.step().await?;
                 if reached(self, &state) {
-                    return Ok(());
+                    return Ok(state);
                 }
             }
         })
