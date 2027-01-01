@@ -73,7 +73,7 @@
     },
     openamrobot_backbone: {
       v1: {
-        path: "openamrobot/backbone/peppy.json5"
+        path: "botshare/openamrobot/backbone/peppy.json5"
       }
     },
     openarm_arm: {

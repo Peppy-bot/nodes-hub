@@ -1,8 +1,8 @@
-"""drive_link's follower as botshare_mobile_base_backbone runs it, for the trace tests of
-the base rule: the follow_state of each drive_states, when the follower
-publishes one, and when each reaches the headset. Every time is on the
-instance's clock in ns, the clock that the headset and the follower read in a
-simulation."""
+"""Trace the drive_link follower in base_control_core.
+
+Each trace records the follow_state in each drive_states message and when
+the follower sends it and the headset receives it. Both read the simulation
+clock in nanoseconds."""
 
 from __future__ import annotations
 
@@ -13,8 +13,8 @@ from typing import Generic, TypeVar
 # 0.5 s pass with no setpoint, or until its turn ends
 # (control_core::drive_link's `WINDOW_NS`).
 WINDOW_NS = 500_000_000
-# The longest the follower goes without a drive_states while the wheels
-# report: base_state's 0.1 s (botshare_mobile_base_backbone's `REPORT_PERIOD_NS`).
+# While the wheels report, the follower publishes at least every 0.1 s
+# (`REPORT_PERIOD_NS` in base_control_core::control).
 REPORT_PERIOD_NS = 100_000_000
 # The longest a message takes to arrive in a trace: 0.5 s, past which a writer
 # counts the base as not reporting.
