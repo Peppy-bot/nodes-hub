@@ -1,8 +1,7 @@
 //! Where this robot carries its sensors, from its model alone, as
 //! sensor_mounts' describe_sensors answers it: the robot frame, the root link
 //! of the model's URDF, each camera of the model, then each 2-D lidar, each in
-//! the URDF's order, with the contract it streams on, its frame and the arm
-//! that carries it.
+//! the URDF's order, with its contract, frame and carrier.
 //! Where a sensor stands is the transforms', and the answer carries no pose.
 //! The node works the answer out once, when it starts, and gives it for as
 //! long as it runs.
@@ -13,19 +12,7 @@ use control_core::serving;
 use peppygen::NodeRunner;
 use peppygen::exposed_services::sensor_mounts::describe_sensors;
 use peppylib::runtime::CancellationToken;
-use robot_description::{CameraFrame, RobotDescription};
-
-/// The contract a camera that gives color alone streams on.
-const RGB_CAMERA: &str = "rgb_camera";
-
-/// The contract a camera that also measures depth streams on.
-const RGBD_CAMERA: &str = "rgbd_camera";
-
-/// The contract a 2-D lidar streams on.
-const LIDAR_2D: &str = "lidar_2d";
-
-/// The carrier sensor_mounts names for a sensor that no arm carries.
-const NO_ARM: &str = "";
+use robot_description::RobotDescription;
 
 /// One sensor of the robot, as describe_sensors lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,8 +23,7 @@ pub struct Sensor {
     pub kind: &'static str,
     /// The sensor's frame: a link of the URDF.
     pub frame: String,
-    /// The arm that carries the sensor ([`RobotDescription::arm_carrying`]),
-    /// or [`NO_ARM`].
+    /// The arm or lift carrying the sensor, empty for a fixed sensor.
     pub carried_by: String,
 }
 
@@ -54,21 +40,18 @@ impl SensorMounts {
     /// The sensors of `description`: each camera of its URDF, then each 2-D
     /// lidar, each in the URDF's order.
     pub fn of(description: &RobotDescription) -> Self {
-        let cameras = description.cameras().iter().map(|camera| Sensor {
-            name: camera.name.clone(),
-            kind: kind_of(camera),
-            frame: camera.frame(),
-            carried_by: carrier_of(description, &camera.parent_link).to_owned(),
-        });
-        let lidars = description.lidars().iter().map(|lidar| Sensor {
-            name: lidar.name.clone(),
-            kind: LIDAR_2D,
-            frame: lidar.frame.clone(),
-            carried_by: carrier_of(description, &lidar.frame).to_owned(),
-        });
+        let sensors = description
+            .sensor_mounts()
+            .map(|(sensor, frame)| Sensor {
+                name: sensor.name,
+                kind: sensor.kind.as_str(),
+                frame,
+                carried_by: sensor.mounted_on,
+            })
+            .collect();
         Self {
             robot_frame: description.root_link().to_owned(),
-            sensors: cameras.chain(lidars).collect(),
+            sensors,
         }
     }
 
@@ -83,23 +66,6 @@ impl SensorMounts {
             self.sensors.iter().map(|s| s.carried_by.clone()).collect(),
         )
     }
-}
-
-/// The contract `camera` streams on: rgbd_camera for a camera the URDF gives
-/// a depth sensor, rgb_camera for one that gives color alone.
-fn kind_of(camera: &CameraFrame) -> &'static str {
-    match camera.depth_range {
-        Some(_) => RGBD_CAMERA,
-        None => RGB_CAMERA,
-    }
-}
-
-/// The name of the arm that carries the sensor's link `link`, or [`NO_ARM`].
-fn carrier_of<'a>(description: &'a RobotDescription, link: &str) -> &'a str {
-    description
-        .arm_carrying(link)
-        .expect("a sensor's link is a link of the URDF")
-        .map_or(NO_ARM, |arm| arm.name.as_str())
 }
 
 /// Starts serving describe_sensors, for as long as the node runs.
@@ -136,14 +102,14 @@ mod tests {
         let answer = SensorMounts {
             robot_frame: "base_link".to_owned(),
             sensors: vec![
-                sensor("wrist", RGB_CAMERA, "left_arm"),
-                sensor("chest", RGBD_CAMERA, NO_ARM),
+                sensor("wrist", "rgb_camera", "left_arm"),
+                sensor("chest", "rgbd_camera", ""),
             ],
         }
         .response();
         assert_eq!(answer.robot_frame, "base_link");
         assert_eq!(answer.sensor_names, ["wrist", "chest"]);
-        assert_eq!(answer.sensor_kinds, [RGB_CAMERA, RGBD_CAMERA]);
+        assert_eq!(answer.sensor_kinds, ["rgb_camera", "rgbd_camera"]);
         assert_eq!(
             answer.sensor_frames,
             ["wrist_optical_frame", "chest_optical_frame"]
@@ -186,8 +152,8 @@ mod tests {
         assert_eq!(
             lidars,
             [
-                ("chest_lidar", LIDAR_2D, "chest_lidar_frame", NO_ARM),
-                ("wrist_lidar", LIDAR_2D, "wrist_lidar_frame", "left_arm"),
+                ("chest_lidar", "lidar_2d", "chest_lidar_frame", ""),
+                ("wrist_lidar", "lidar_2d", "wrist_lidar_frame", "left_arm"),
             ]
         );
         assert_eq!(

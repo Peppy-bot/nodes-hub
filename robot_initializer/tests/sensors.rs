@@ -1,11 +1,10 @@
 //! Where the robot carries its sensors, over the wire: describe_sensors
-//! answers the robot frame, the root link of the model's URDF, and each
-//! camera of the bundled model in the URDF's order, with the contract it
-//! streams on, its optical frame and the arm that carries it; a model with no
-//! camera answers empty arrays.
+//! answers the model's root link and each camera and lidar with its
+//! contract, frame and carrier.
 
 use std::time::Duration;
 
+use peppygen::fixtures::exposed_services::robot_capabilities::get_capabilities;
 use peppygen::fixtures::exposed_services::sensor_mounts::describe_sensors;
 use peppygen::fixtures::harness::{Config, Harness};
 
@@ -73,7 +72,7 @@ async fn a_robot_whose_model_carries_no_camera_answers_empty_arrays() -> peppyge
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_botshare_base_names_its_depth_camera_then_its_lidar_on_no_arm() -> peppygen::Result<()> {
+async fn a_botshare_base_has_a_fixed_depth_camera_and_lidar() -> peppygen::Result<()> {
     let config = Config {
         parameters: Some(parameters("botshare_base")),
         ..on_its_own_hardware()
@@ -89,6 +88,41 @@ async fn a_botshare_base_names_its_depth_camera_then_its_lidar_on_no_arm() -> pe
         ["base_camera_optical_frame", "lidar_frame"]
     );
     assert_eq!(answer.carried_by, ["", ""]);
+
+    harness.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn openamrobot_reports_the_same_five_carriers_in_both_services() -> peppygen::Result<()> {
+    let config = Config {
+        parameters: Some(parameters("openamrobot_v2")),
+        ..on_its_own_hardware()
+    };
+    let (harness, _mocks) = Harness::start_with(config, robot_initializer::setup).await?;
+    let mounts = describe_sensors::poll(&harness, WIRE).await?;
+    let caps = get_capabilities::poll(&harness, WIRE).await?;
+    assert_eq!(mounts.robot_frame, "base_footprint");
+    assert_eq!(
+        mounts.sensor_names,
+        [
+            "base_camera",
+            "head_camera",
+            "wrist_left",
+            "wrist_right",
+            "lidar"
+        ]
+    );
+    assert_eq!(mounts.carried_by, ["", "lift", "left_arm", "right_arm", ""]);
+    assert_eq!(caps.sensors.len(), mounts.sensor_names.len());
+    for (index, sensor) in caps.sensors.iter().enumerate() {
+        assert_eq!(sensor.name, mounts.sensor_names[index]);
+        assert_eq!(sensor.kind, mounts.sensor_kinds[index]);
+        assert_eq!(
+            sensor.mounted_on, mounts.carried_by[index],
+            "{}",
+            sensor.name
+        );
+    }
 
     harness.shutdown().await
 }

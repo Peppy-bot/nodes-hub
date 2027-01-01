@@ -430,7 +430,7 @@ dependencies = [
 [[package]]
 name = "chain_kinematics"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#c13d5175a6e644dd180d6197a362f4b2f458c05c"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#c5e639e37c2d16e4ed1cbf01036c3a423eb41f60"
 dependencies = [
  "nalgebra",
  "thiserror 2.0.21",
@@ -560,7 +560,7 @@ dependencies = [
 [[package]]
 name = "control_core"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#c13d5175a6e644dd180d6197a362f4b2f458c05c"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#c5e639e37c2d16e4ed1cbf01036c3a423eb41f60"
 dependencies = [
  "frame_tree",
  "thiserror 2.0.21",
@@ -1073,7 +1073,7 @@ dependencies = [
 [[package]]
 name = "frame_tree"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#c13d5175a6e644dd180d6197a362f4b2f458c05c"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#c5e639e37c2d16e4ed1cbf01036c3a423eb41f60"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -3575,7 +3575,7 @@ dependencies = [
 [[package]]
 name = "robot_description"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#c13d5175a6e644dd180d6197a362f4b2f458c05c"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#c5e639e37c2d16e4ed1cbf01036c3a423eb41f60"
 dependencies = [
  "chain_kinematics",
  "frame_tree",

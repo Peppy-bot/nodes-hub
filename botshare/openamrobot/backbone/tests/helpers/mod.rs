@@ -21,7 +21,7 @@ mod parameters;
 
 pub const MODEL: &str = "openamrobot_v2";
 pub const BUDGET: Duration = Duration::from_secs(30);
-const STEP_NS: u64 = 10_000_000;
+pub const STEP_NS: u64 = 10_000_000;
 const ROBOT: &str = "alpha";
 
 pub async fn boot(model: &str) -> peppygen::Result<(Harness, Mocks, Fault)> {

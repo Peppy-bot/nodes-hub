@@ -701,9 +701,8 @@ impl Admission {
         }
         if !state.parts_within_footprint {
             return Err(precondition_failed(
-                "drive_states reports parts_within_footprint false, a limb outside the base's \
-                 footprint: bring the limbs home with postures' move_to_home, then send the \
-                 goal again",
+                "drive_states reports parts_within_footprint false. Call robot.move_to_home, \
+                 wait for the measured parts to be inside the footprint, then send the goal again",
             ));
         }
         match state.follow {

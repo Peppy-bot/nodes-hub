@@ -180,11 +180,12 @@ pub const LIDAR_2D: &str = "lidar_2d";
 /// optical frame, x right, y down and z along the view.
 const BODY_TO_OPTICAL: Quaternion = [-0.5, 0.5, -0.5, 0.5];
 
-/// A camera of the rig: its name, where the base carries it, its body turned
+/// A camera of the rig: its name, its carrier, its pose with its body turned
 /// by `yaw_rad` about the vertical, then pitched down by `pitch_rad`, and its
 /// lens.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Mount {
+    pub carried_by: &'static str,
     pub name: &'static str,
     pub position: [f64; 3],
     pub yaw_rad: f64,
@@ -219,6 +220,7 @@ const SIDE_PITCH_RAD: f64 = 10.0 * PI / 180.0;
 
 /// The camera at the base's front edge, 0.30 m up, pitched 10 degrees down.
 pub const FRONT: Mount = Mount {
+    carried_by: "",
     name: "front",
     position: [0.225, 0.0, 0.3],
     yaw_rad: 0.0,
@@ -228,6 +230,7 @@ pub const FRONT: Mount = Mount {
 
 /// The camera at the base's left edge, looking left.
 pub const LEFT: Mount = Mount {
+    carried_by: "",
     name: "left",
     position: [0.0, 0.205, 0.3],
     yaw_rad: PI / 2.0,
@@ -237,6 +240,7 @@ pub const LEFT: Mount = Mount {
 
 /// The camera at the base's back edge, looking back.
 pub const BACK: Mount = Mount {
+    carried_by: "",
     name: "back",
     position: [-0.225, 0.0, 0.3],
     yaw_rad: PI,
@@ -246,6 +250,7 @@ pub const BACK: Mount = Mount {
 
 /// The camera at the base's right edge, looking right.
 pub const RIGHT: Mount = Mount {
+    carried_by: "",
     name: "right",
     position: [0.0, -0.205, 0.3],
     yaw_rad: -PI / 2.0,
@@ -260,6 +265,7 @@ pub const RING: [Mount; 4] = [FRONT, LEFT, BACK, RIGHT];
 /// A camera on top of the base, over its origin, 0.5 m up, pitched 30
 /// degrees down, so its view holds the base's own deck.
 pub const TOP: Mount = Mount {
+    carried_by: "",
     name: "top",
     position: [0.0, 0.0, 0.5],
     yaw_rad: 0.0,
@@ -1317,16 +1323,15 @@ async fn boot(
     }
 }
 
-/// describe_sensors' answer: each camera of `mounts` a depth camera fixed to
-/// the base at its colour optical frame, then each lidar of `lidars` a lidar
-/// at its sensor frame, carried by the part it names.
+/// The colour optical frame of each camera and the sensor frame of each lidar,
+/// with the part that carries each sensor.
 pub fn sensors_answer(
     mounts: &[Mount],
     lidars: &[LidarMount],
 ) -> sensor_mounts::describe_sensors::ResponseData {
     let sensors: Vec<(&str, &str, String, &str)> = mounts
         .iter()
-        .map(|mount| (mount.name, DEPTH_CAMERA, mount.frame(), ""))
+        .map(|mount| (mount.name, DEPTH_CAMERA, mount.frame(), mount.carried_by))
         .chain(
             lidars
                 .iter()
