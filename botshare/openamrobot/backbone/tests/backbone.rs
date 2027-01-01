@@ -118,6 +118,27 @@ impl Rig {
         Ok(goal)
     }
 
+    async fn assert_arm_refusal(
+        &self,
+        kind: move_arm_joints::FailureKind,
+        cause: &str,
+    ) -> peppygen::Result<()> {
+        let request = arm("left_arm", self.left);
+        let goal =
+            move_arm_joints::send_goal(&self.harness, &request, DEFAULT_FEEDBACK_BOUND, BUDGET)
+                .await?;
+        let refusal = goal.refusal.expect("arm refusal");
+        assert_eq!(refusal.kind, kind, "{}", refusal.message);
+        assert!(refusal.message.contains(cause), "{}", refusal.message);
+        let error = check_arm_move::poll(&self.harness, &Self::arm_probe(), BUDGET)
+            .await
+            .expect_err("plan check refusal");
+        let failure = check_arm_move::Failure::of(&error).expect("arm refusal");
+        assert_eq!(failure.kind.as_str(), kind.as_str());
+        assert_eq!(failure.message, refusal.message);
+        Ok(())
+    }
+
     async fn start_arm_move(&mut self) -> peppygen::Result<move_arm_joints::GoalHandle> {
         let request = arm("left_arm", self.left);
         let goal =
@@ -475,8 +496,7 @@ async fn simultaneous_drive_and_lift_admit_exactly_one_group() -> peppygen::Resu
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn late_drive_writer_blocks_lifting_and_losing_its_turn_stops_the_base()
--> peppygen::Result<()> {
+async fn late_drive_writer_blocks_arm_and_lift_moves_until_its_turn_ends() -> peppygen::Result<()> {
     let mut rig = Rig::start(0.).await?;
     let writer = rig
         .harness
@@ -495,7 +515,13 @@ async fn late_drive_writer_blocks_lifting_and_losing_its_turn_stops_the_base()
     let command = rig.forward(motion_epoch);
     publisher.publish(&command).await?;
     rig.await_leader_stream().await?;
-    rig.advance(10).await?;
+    rig.advance(5).await?;
+    rig.report_lift(0.003).await?;
+    rig.assert_arm_refusal(move_arm_joints::FailureKind::LeaderStreaming, "base")
+        .await?;
+    for _ in 0..5 {
+        assert_eq!(rig.step_without_lift().await?.follow_state, "following");
+    }
     assert!(
         command_at!(rig.base.joint_setpoints, rig.now())
             .velocities
@@ -729,25 +755,18 @@ async fn fleet_halt_cancels_the_lift_and_refuses_a_new_move() -> peppygen::Resul
     );
 
     rig.report_lift(0.015).await?;
-    let request = arm("left_arm", rig.left);
-    let goal =
-        move_arm_joints::send_goal(&rig.harness, &request, DEFAULT_FEEDBACK_BOUND, BUDGET).await?;
-    let refusal = goal.refusal.expect("halted arm");
-    assert_eq!(refusal.kind, move_arm_joints::FailureKind::Halted);
-    assert!(refusal.message.contains("operator"));
-    let error = check_arm_move::poll(&rig.harness, &Rig::arm_probe(), BUDGET)
-        .await
-        .expect_err("halted plan check");
-    let failure = check_arm_move::Failure::of(&error).expect("arm refusal");
-    assert_eq!(failure.kind, check_arm_move::FailureKind::Halted);
-    assert_eq!(failure.message, refusal.message);
+    rig.assert_arm_refusal(move_arm_joints::FailureKind::Halted, "operator")
+        .await?;
     rig.harness.shutdown().await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn measured_lift_motion_blocks_drive_before_the_next_control_tick() -> peppygen::Result<()> {
+async fn measured_lift_motion_blocks_arm_and_drive_goals_before_the_next_control_tick()
+-> peppygen::Result<()> {
     let mut rig = Rig::start(0.1).await?;
     rig.report_lift(0.015).await?;
+    rig.assert_arm_refusal(move_arm_joints::FailureKind::PreconditionFailed, "lift")
+        .await?;
     let drive = rig.drive().await?;
     let refusal = drive
         .refusal

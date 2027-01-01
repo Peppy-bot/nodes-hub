@@ -389,14 +389,9 @@ impl Motion {
                 "wait for a fresh lift measurement",
             ));
         }
-        if !s.lift.at_rest(ns) {
-            return Err(ArmFailure::new(
-                ArmKind::PreconditionFailed,
-                "wait for the lift to stop",
-            ));
-        }
+        let lift_at_rest = s.lift.at_rest(ns);
         let base = &self.fleet.base;
-        if claim {
+        if claim && lift_at_rest {
             base.hold_for_part(&self.base_slot, clock::now_ns)
         } else {
             base.check_for_part(&self.base_slot, clock::now_ns)
@@ -411,7 +406,14 @@ impl Motion {
                 },
                 f.message,
             )
-        })
+        })?;
+        if !lift_at_rest {
+            return Err(ArmFailure::new(
+                ArmKind::PreconditionFailed,
+                "wait for the lift to stop",
+            ));
+        }
+        Ok(())
     }
 
     pub fn arm_goal<T, K>(
