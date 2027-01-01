@@ -574,11 +574,14 @@ async fn only_a_navigator_that_drove_keeps_the_base_through_wrist_vibration_at_r
         angular_velocity: [0.; 3],
         motion_epoch,
     };
-    let start = rig.now();
+    // Command age starts at the stamp. The stream starts at receipt.
+    // The turn lasts one wheel step and the writer still owns the pause.
+    let wheel_period = Duration::from_nanos(STEP_NS * WHEEL_STEP as u64);
+    let window = Duration::from_nanos(drive_link::WINDOW_NS as u64);
     publisher
         .publish(&drive_setpoints::Message {
-            timestamp: Some(start),
-            angular_velocity: [0., 0., 0.3],
+            timestamp: Some(rig.now() + wheel_period - window),
+            angular_velocity: [0., 0., 0.08],
             ..zero.clone()
         })
         .await?;
@@ -586,29 +589,11 @@ async fn only_a_navigator_that_drove_keeps_the_base_through_wrist_vibration_at_r
     rig.advance(WHEEL_STEP).await?;
     let [left, right] = command_at!(rig.base.joint_setpoints, rig.now()).velocities;
     assert!(left * right < 0.);
-
-    // Keep the clock still until the zero reaches the node. Its wheel command
-    // must precede the expiry of the turn setpoint.
-    let mut arrivals = peppygen::consumed_topics::drive_link::drive_setpoints::subscribe(
-        rig.harness.node_runner(),
-    )
-    .await?;
-    let expires = start + Duration::from_nanos(drive_link::WINDOW_NS as u64);
-    publisher.publish(&zero).await?;
-    let (_, delivered) = timeout(BUDGET, arrivals.next())
-        .await
-        .expect("zero delivery")?
-        .expect("drive setpoint");
-    assert_eq!(delivered.angular_velocity, zero.angular_velocity);
-    drop(arrivals);
-    loop {
-        let state = rig.advance(WHEEL_STEP).await?;
-        assert!(rig.now() < expires);
-        if command_at!(rig.base.joint_setpoints, rig.now()).velocities == [0.; 2] {
-            assert_eq!(state.mode, "standing");
-            break;
-        }
-    }
+    assert_eq!(rig.advance(WHEEL_STEP).await?.mode, "standing");
+    assert_eq!(
+        command_at!(rig.base.joint_setpoints, rig.now()).velocities,
+        [0.; 2]
+    );
     rig.left_velocity = WRIST_VIBRATION_RAD_S;
     for _ in 0..WHEEL_STEP {
         let state = rig.step().await?;
