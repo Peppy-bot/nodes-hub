@@ -16,8 +16,6 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use control_core::geometry::{Pose, Stamped};
-use control_core::positive_finite::PositiveFinite;
 use control_core::receiving::{Tagged, receive, tagged};
 use control_core::robot_tree::Placer;
 use control_core::stream_window::StreamWindow;
@@ -32,11 +30,14 @@ use peppygen::{NodeRunner, ProducerRef, Turn, write_access};
 use peppylib::runtime::CancellationToken;
 use peppylib::write_access::EndpointWriter;
 use robot_description::{ArmId, PerArm};
-use srs_model::JointVec;
 use tokio::sync::watch;
 use tracing::{error, warn};
 
 use arm_control_core::robot::{ARMS, LIMBS};
+use arm_control_core::streams::input::{
+    PoseSetpoint, parse_gripper_command, parse_gripper_state, parse_joint_command,
+    parse_joint_state, place_pose_command,
+};
 use arm_control_core::streams::{ArmState, GovernorConfig, GripperCommand, GripperState, Leaders};
 use arm_control_core::upstream::Upstream;
 
@@ -226,122 +227,6 @@ async fn next_linked<Raw>(
             return Ok(message);
         }
     }
-}
-
-/// Parses one arm follower's inbound joint_states payload. This backbone drives
-/// fixed 7-joint arms whose followers always measure velocity, so a message
-/// must carry exactly [`ARM_DOF`] positions with matching velocities,
-/// all finite; the generic contract's empty-velocities form is deliberately
-/// rejected here rather than half-accepted.
-fn parse_joint_state(
-    received: Instant,
-    timestamp: SystemTime,
-    positions: Vec<f64>,
-    velocities: Vec<f64>,
-) -> Result<ArmState, &'static str> {
-    let finite = positions
-        .iter()
-        .chain(velocities.iter())
-        .all(|v| v.is_finite());
-    let Ok(positions) = JointVec::try_from(positions) else {
-        return Err("a non-arm joint count");
-    };
-    let Ok(velocities) = JointVec::try_from(velocities) else {
-        return Err("a velocity count that does not match its joints");
-    };
-    if !finite {
-        return Err("non-finite values");
-    }
-    Ok(ArmState {
-        positions,
-        velocities,
-        timestamp,
-        received,
-    })
-}
-
-/// Parses one commanded arm setpoint: exactly [`ARM_DOF`] finite
-/// positions. The wire's velocities and efforts are not parsed: the backbone
-/// plans its own velocity shaping over the governed position stream.
-fn parse_joint_command(positions: Vec<f64>) -> Result<Upstream, &'static str> {
-    let finite = positions.iter().all(|v| v.is_finite());
-    let Ok(positions) = JointVec::try_from(positions) else {
-        return Err("a non-arm joint count");
-    };
-    if !finite {
-        return Err("non-finite values");
-    }
-    Ok(Upstream::Joints(positions))
-}
-
-/// One commanded end-effector pose of pose_link, field for field.
-struct PoseSetpoint {
-    frame: Option<String>,
-    timestamp: Option<SystemTime>,
-    position: [f64; 3],
-    orientation: [f64; 4],
-}
-
-/// Parses one commanded end-effector pose into the geometry types, in its
-/// frame or, with none, in the robot frame, and places it in the robot frame
-/// by the robot's tree, as pose_link places a setpoint; a pose no contract
-/// takes, as one whose orientation is no unit quaternion,
-/// and one the tree cannot place are refused, and the listener drops them.
-async fn place_pose_command(
-    placer: Arc<Placer>,
-    setpoint: PoseSetpoint,
-) -> Result<Upstream, String> {
-    let stamped = Pose::parse(setpoint.position, setpoint.orientation)
-        .and_then(|pose| {
-            let frame = placer.frame_of(setpoint.frame.as_deref());
-            Stamped::parse(frame, setpoint.timestamp, pose)
-        })
-        .map_err(|e| format!("a pose no contract takes: {e}"))?;
-    let placed = placer
-        .place(&stamped)
-        .await
-        .map_err(|e| format!("a pose the robot's tree cannot place: {e}"))?;
-    Ok(Upstream::Pose(placed.value.into()))
-}
-
-/// Parses one commanded gripper setpoint: finite fields, a non-negative effort
-/// cap, with the wire's 0 (no preference) parsed to `None`. The opening is
-/// clamped later by the coordinator, matching the arm command path.
-fn parse_gripper_command(opening: f64, max_effort: f64) -> Result<GripperCommand, &'static str> {
-    if !opening.is_finite() || !max_effort.is_finite() {
-        return Err("non-finite values");
-    }
-    if max_effort < 0.0 {
-        return Err("a negative max_effort");
-    }
-    Ok(GripperCommand {
-        opening,
-        max_effort: PositiveFinite::parse(max_effort).ok(),
-    })
-}
-
-/// Parses one gripper follower's inbound measured state: finite fields, the
-/// fraction clamped into the contract's `[0, 1]`, the ceiling non-negative.
-fn parse_gripper_state(
-    received: Instant,
-    timestamp: SystemTime,
-    opening: f64,
-    effort: f64,
-    max_effort: f64,
-) -> Result<GripperState, &'static str> {
-    if !opening.is_finite() || !effort.is_finite() || !max_effort.is_finite() {
-        return Err("non-finite values");
-    }
-    if max_effort < 0.0 {
-        return Err("a negative effort ceiling");
-    }
-    Ok(GripperState {
-        fraction: opening.clamp(0.0, 1.0),
-        effort,
-        max_effort,
-        timestamp,
-        received,
-    })
 }
 
 /// The arms the `left_*` and the `right_*` slots serve, in that order:
@@ -770,6 +655,7 @@ mod tests {
     use arm_control_core::streams::{LEADER_STREAMING_WINDOW, LeaderActivity};
     use control_core::geometry::pose_arrays;
     use control_core::node_clock::NodeClock;
+    use control_core::positive_finite::PositiveFinite;
     use control_core::robot_tree::RobotTree;
     use frame_tree::{FrameName, MovingMessage, Publisher, StaticMessage, TransformRecord};
     use peppylib::testing::MockTurns;

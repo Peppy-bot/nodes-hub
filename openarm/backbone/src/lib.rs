@@ -35,7 +35,6 @@ mod startup;
 mod streams;
 #[cfg(test)]
 mod test_support;
-mod upstream;
 mod workspace;
 mod workspace_service;
 

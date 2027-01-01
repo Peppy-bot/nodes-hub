@@ -36,7 +36,7 @@ RECORDED_MINUTES: Mapping[str, float] = {
     "openarm/backbone": 8.5,
     "motion_planner": 6.6,
     "base_navigator": 5.1,
-    "botshare/backbone": 4.0,
+    "botshare/mobile_platform/backbone": 4.0,
     "rerun_viewer": 4.0,
     "robot_initializer": 3.4,
     "lerobot_recorder": 3.2,

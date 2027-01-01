@@ -298,7 +298,9 @@ impl Rig {
                 clock: peppylib::testing::HarnessClock::Consumer,
                 ..Config::default()
             },
-            move |params, runner| botshare_backbone::setup(params, runner, raised.clone()),
+            move |params, runner| {
+                botshare_mobile_platform_backbone::setup(params, runner, raised.clone())
+            },
         )
         .await
         .expect("the harness starts the node");

@@ -1,5 +1,5 @@
-//! botshare_backbone: the robot's backbone of botshare.ai's mobile base,
-//! the base alone. It drives the two wheels over joint_link, reports the base's
+//! The Botshare Mobile Platform backbone.
+//! It drives the two wheels over joint_link, reports the base's
 //! odometry and its limits (base_state, drive_link's drive_states) and the
 //! transforms it measures (transforms), follows its writer's velocity setpoints
 //! (drive_link), and runs the base's planned moves (base_motion) and the
