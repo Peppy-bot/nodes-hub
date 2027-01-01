@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::fmt::Display;
 use std::future::{Future, ready};
 use std::ops::ControlFlow;
@@ -29,16 +30,19 @@ use arm_control_core::robot::{ARMS, LIMBS};
 use arm_control_core::streams::{ArmState, GovernorConfig, GripperCommand, GripperState};
 use arm_control_core::upstream::Upstream;
 
+// Bound each limb's queue even when simulation time stands still.
+const MAX_PENDING: usize = 256;
+
 struct Report<T> {
     timestamp: SystemTime,
-    arrival: Instant,
+    received: Instant,
     payload: T,
 }
 
 struct FollowerReports<T> {
     epoch: u64,
     newest: PerArm<Option<SystemTime>, ARMS>,
-    early: PerArm<Option<Report<T>>, ARMS>,
+    pending: PerArm<VecDeque<Report<T>>, ARMS>,
     incoming: Option<(ArmId, Report<T>)>,
 }
 
@@ -47,7 +51,7 @@ impl<T> FollowerReports<T> {
         Self {
             epoch,
             newest: PerArm::from_fn(|_| None),
-            early: PerArm::from_fn(|_| None),
+            pending: PerArm::from_fn(|_| VecDeque::new()),
             incoming: None,
         }
     }
@@ -65,42 +69,66 @@ impl<T> FollowerReports<T> {
         time: Option<SystemTime>,
         simulated: bool,
         window: StreamWindow<Duration>,
+        expire: impl Fn(ArmId, Instant),
     ) -> Option<(ArmId, Report<T>)> {
         self.observe_epoch(epoch);
+        if let Some((arm, report)) = self.incoming.take()
+            && self.newest[arm].is_none_or(|stamp| report.timestamp > stamp)
+            && (simulated || time.is_some_and(|at| report.timestamp <= at))
+            && let Err(index) =
+                self.pending[arm].binary_search_by_key(&report.timestamp, |r| r.timestamp)
+        {
+            self.pending[arm].insert(index, report);
+        }
+
         for arm in slot_arms() {
-            let Some(report) = &self.early[arm] else {
+            let pending = &mut self.pending[arm];
+            let due = pending.partition_point(|r| time.is_some_and(|at| r.timestamp <= at));
+            let newest = pending.drain(..due).next_back();
+            pending.retain(|r| {
+                window.streams(Some(r.received), now)
+                    && time.is_none_or(|at| {
+                        window.streams(
+                            Some(Duration::ZERO),
+                            r.timestamp.duration_since(at).expect("a future reading"),
+                        )
+                    })
+            });
+            if pending.len() > MAX_PENDING {
+                pending.pop_front();
+            }
+            let Some(mut report) = newest else {
                 continue;
             };
-            if !window.streams(Some(report.arrival), now) {
-                self.early[arm] = None;
-            } else if time.is_some_and(|at| at >= report.timestamp) {
-                return Some((arm, self.early[arm].take().expect("a pending report")));
+            self.newest[arm] = Some(report.timestamp);
+            let age = time.and_then(|at| at.duration_since(report.timestamp).ok());
+            let Some(measured) = age.and_then(|age| now.checked_sub(age)) else {
+                continue;
+            };
+            report.received = report.received.min(measured);
+            if window.streams(Some(report.received), now) {
+                return Some((arm, report));
             }
-        }
-        let (arm, report) = self.incoming.take()?;
-        if self.newest[arm].is_some_and(|stamp| report.timestamp <= stamp) {
-            return None;
-        }
-        if time.is_some_and(|at| report.timestamp <= at) {
-            return Some((arm, report));
-        }
-        if simulated
-            && time.is_none_or(|at| {
-                window.streams(
-                    Some(Duration::ZERO),
-                    report
-                        .timestamp
-                        .duration_since(at)
-                        .expect("an early report"),
-                )
-            })
-            && self.early[arm]
-                .as_ref()
-                .is_none_or(|prior| report.timestamp < prior.timestamp)
-        {
-            self.early[arm] = Some(report);
+            expire(arm, report.received);
         }
         None
+    }
+}
+
+struct Followers<T> {
+    latest: PerArm<watch::Sender<Option<T>>, ARMS>,
+    received: fn(&mut T) -> &mut Instant,
+}
+
+impl<T> Followers<T> {
+    fn expire(&self, arm: ArmId, at: Instant) {
+        // The arm coordinator keeps the measured pose after seeding. Its
+        // watchdog and the motion gates both read the freshness timestamp.
+        self.latest[arm].send_if_modified(|state| {
+            let Some(previous) = state else { return false };
+            *(self.received)(previous) = at;
+            true
+        });
     }
 }
 
@@ -111,42 +139,43 @@ async fn follow_states<Raw, Parsed>(
     window: StreamWindow<Duration>,
     mut next_message: impl AsyncFnMut() -> Received<(SystemTime, Raw)>,
     parse: impl Fn(Instant, SystemTime, Raw) -> Result<Parsed, &'static str>,
-    latest: PerArm<watch::Sender<Option<Parsed>>, ARMS>,
+    followers: Followers<Parsed>,
 ) {
-    let mut reports = FollowerReports::new(clock.steps_back());
+    let latest = followers.latest.clone();
+    let mut reports = FollowerReports::<Parsed>::new(clock.steps_back());
     let simulated = clock.origin().is_some();
     let next_state = async move || loop {
         let epoch = clock.steps_back();
         let now = clock.monotonic();
         let time = clock.now().ok();
-        if let Some((arm, report)) = reports.next(epoch, now, time, simulated, window) {
-            let age = time.and_then(|at| at.duration_since(report.timestamp).ok());
-            let Some(measured) = age.and_then(|age| now.checked_sub(age)) else {
-                continue;
-            };
-            let since = measured.min(report.arrival);
-            if !window.streams(Some(since), now) || epoch != clock.steps_back() {
+        if let Some((arm, report)) = reports.next(epoch, now, time, simulated, window, |arm, at| {
+            followers.expire(arm, at)
+        }) {
+            if epoch != clock.steps_back() {
                 continue;
             }
-            let result = parse(since, report.timestamp, report.payload).map_err(str::to_owned);
-            if result.is_ok() {
-                reports.newest[arm] = Some(report.timestamp);
-            }
-            return Ok(Some((arm, result)));
+            let mut state = report.payload;
+            *(followers.received)(&mut state) = report.received;
+            return Ok(Some((arm, Ok(state))));
         }
         let message = tokio::select! {
-            _ = clock.next_tick(), if reports.early.iter().any(Option::is_some) => continue,
+            _ = clock.next_tick(), if reports.pending.iter().any(|queue| !queue.is_empty()) => continue,
             next = next_message() => next?,
         };
         let Some((arm, (timestamp, payload))) = message else {
             return Ok(None);
         };
         reports.observe_epoch(clock.steps_back());
+        let received = clock.monotonic();
+        let payload = match parse(received, timestamp, payload) {
+            Ok(reading) => reading,
+            Err(reason) => return Ok(Some((arm, Err(reason.to_owned())))),
+        };
         reports.incoming = Some((
             arm,
             Report {
                 timestamp,
-                arrival: clock.monotonic(),
+                received,
                 payload,
             },
         ));
@@ -583,7 +612,10 @@ pub async fn run_joint_state_listener(
         |since, stamp, (positions, velocities)| {
             parse_joint_state(since, stamp, positions, velocities)
         },
-        latest,
+        Followers {
+            latest,
+            received: |s| &mut s.received,
+        },
     )
     .await;
 }
@@ -633,7 +665,10 @@ pub async fn run_gripper_state_listener(
         |since, stamp, (opening, effort, max_effort)| {
             parse_gripper_state(since, stamp, opening, effort, max_effort)
         },
-        latest,
+        Followers {
+            latest,
+            received: |s| &mut s.received,
+        },
     )
     .await;
 }
@@ -662,4 +697,132 @@ pub async fn run_governor_config_listener(
         },
     )
     .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WINDOW: StreamWindow<Duration> = StreamWindow::new(Duration::from_millis(100));
+
+    fn stamp(ms: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_millis(ms)
+    }
+
+    fn reading(arm: ArmId, received: Instant, ms: u64) -> (ArmId, Report<u64>) {
+        (
+            arm,
+            Report {
+                timestamp: stamp(ms),
+                received,
+                payload: ms,
+            },
+        )
+    }
+
+    fn tick(reports: &mut FollowerReports<u64>, start: Instant, ms: u64) -> Option<(ArmId, u64)> {
+        let now = start + Duration::from_millis(ms);
+        reports
+            .next(0, now, Some(stamp(ms)), true, WINDOW, |_, _| {})
+            .map(|(arm, report)| (arm, report.payload))
+    }
+
+    #[test]
+    fn each_limb_publishes_its_newest_due_report_once() {
+        let [left, right] = slot_arms();
+        let start = Instant::now();
+        let mut reports = FollowerReports::new(0);
+        for (arm, ms) in [(left, 10), (left, 30), (left, 20), (right, 15)] {
+            reports.incoming = Some(reading(arm, start, ms));
+            assert_eq!(tick(&mut reports, start, 0), None);
+        }
+        assert_eq!(tick(&mut reports, start, 20), Some((left, 20)));
+        assert_eq!(tick(&mut reports, start, 20), Some((right, 15)));
+        reports.incoming = Some(reading(left, start, 19));
+        assert_eq!(tick(&mut reports, start, 20), None);
+        reports.incoming = Some(reading(left, start, 40));
+        assert_eq!(tick(&mut reports, start, 40), Some((left, 40)));
+        assert_eq!(tick(&mut reports, start, 40), None);
+    }
+
+    #[test]
+    fn a_clock_jump_discards_expired_and_previous_epoch_measurements() {
+        let [left, _] = slot_arms();
+        let start = Instant::now();
+        let mut reports = FollowerReports::new(0);
+        reports.incoming = Some(reading(left, start, 10));
+        assert_eq!(tick(&mut reports, start, 0), None);
+        let now = start + Duration::from_millis(105);
+        reports.incoming = Some(reading(left, now, 1));
+        assert_eq!(tick(&mut reports, start, 105), None);
+        reports.incoming = Some(reading(left, now, 110));
+        assert_eq!(tick(&mut reports, start, 105), None);
+        assert!(
+            reports
+                .next(1, now, Some(stamp(110)), true, WINDOW, |_, _| {})
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn an_expired_newest_report_excludes_late_older_readings() {
+        let [left, _] = slot_arms();
+        let start = Instant::now();
+        let mut reports = FollowerReports::new(0);
+        reports.incoming = Some(reading(left, start, 90));
+        assert_eq!(tick(&mut reports, start, 0), None);
+        reports.incoming = Some(reading(left, start + Duration::from_millis(70), 85));
+        assert_eq!(tick(&mut reports, start, 70), None);
+        assert_eq!(tick(&mut reports, start, 105), None);
+        reports.incoming = Some(reading(left, start + Duration::from_millis(105), 89));
+        assert_eq!(tick(&mut reports, start, 105), None);
+    }
+
+    #[test]
+    fn an_expired_newest_report_ages_the_published_pose_without_reseeding() {
+        let [left, _] = slot_arms();
+        let start = Instant::now();
+        let mut reports = FollowerReports::new(0);
+        let followers = Followers::<Report<u64>> {
+            latest: PerArm::from_fn(|_| watch::channel(None).0),
+            received: |state| &mut state.received,
+        };
+        let measured = followers.latest[left].subscribe();
+        for (ms, sample) in [(0, Some(90)), (70, Some(70)), (105, None)] {
+            let now = start + Duration::from_millis(ms);
+            reports.incoming = sample.map(|stamp| reading(left, now, stamp));
+            if let Some((_, report)) =
+                reports.next(0, now, Some(stamp(ms)), true, WINDOW, |arm, at| {
+                    followers.expire(arm, at)
+                })
+            {
+                followers.latest[left].send_replace(Some(report));
+            }
+        }
+        let state = measured.borrow();
+        let previous = state.as_ref().expect("a seeded pose");
+        assert_eq!(previous.payload, 70);
+        assert!(!WINDOW.streams(Some(previous.received), start + Duration::from_millis(105)));
+    }
+
+    #[test]
+    fn a_paused_clock_bounds_each_queue_and_keeps_the_newest_reading() {
+        let [left, right] = slot_arms();
+        let start = Instant::now();
+        let mut reports = FollowerReports::new(0);
+        reports.incoming = Some(reading(right, start, 101));
+        assert_eq!(tick(&mut reports, start, 0), None);
+        assert!(reports.pending[right].is_empty());
+        for ns in 1..=MAX_PENDING as u64 + 1 {
+            let (arm, mut report) = reading(left, start, ns);
+            report.timestamp = stamp(0) + Duration::from_nanos(ns);
+            reports.incoming = Some((arm, report));
+            assert_eq!(tick(&mut reports, start, 0), None);
+        }
+        assert_eq!(reports.pending[left].len(), MAX_PENDING);
+        assert_eq!(
+            tick(&mut reports, start, 1),
+            Some((left, MAX_PENDING as u64 + 1))
+        );
+    }
 }
