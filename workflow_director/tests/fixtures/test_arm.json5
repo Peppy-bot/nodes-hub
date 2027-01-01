@@ -195,22 +195,24 @@
         marks: ["moves_robot"],
       },
     ],
-    topics: [
-      { name: "state", description: "Whether the arm is busy and holds an item.", qos_profile: "standard", message_format: { busy: "bool", holding: "bool" } },
-      {
-        name: "limb_states",
-        description: "The grasp point of each arm in frame at timestamp.",
-        qos_profile: "sensor_data",
-        message_format: {
-          frame: "string",
-          timestamp: "time",
-          arm_names: { $type: "array", $items: "string" },
-          grasp_points: {
-            $type: "array",
-            $items: { $type: "object", position: { $type: "array", $items: "f64", $length: 3 }, orientation: { $type: "array", $items: "f64", $length: 4 } },
+    topics: {
+      emits: [
+        { name: "state", description: "Whether the arm is busy and holds an item.", qos_profile: "standard", message_format: { busy: "bool", holding: "bool" } },
+        {
+          name: "limb_states",
+          description: "The grasp point of each arm in frame at timestamp.",
+          qos_profile: "sensor_data",
+          message_format: {
+            frame: "string",
+            timestamp: "time",
+            arm_names: { $type: "array", $items: "string" },
+            grasp_points: {
+              $type: "array",
+              $items: { $type: "object", position: { $type: "array", $items: "f64", $length: 3 }, orientation: { $type: "array", $items: "f64", $length: 4 } },
+            },
           },
         },
-      },
-    ],
+      ],
+    },
   },
 }
