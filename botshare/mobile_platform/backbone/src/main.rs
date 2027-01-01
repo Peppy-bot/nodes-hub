@@ -1,5 +1,5 @@
 //! Binary entry point for the differential base: tracing, then hand the
-//! library's [`botshare_mobile_base_backbone::setup`] to the node runtime with the
+//! library's [`botshare_mobile_platform_backbone::setup`] to the node runtime with the
 //! node's fault. All node logic lives in the library so the harness tests
 //! boot the same entry point in-process.
 
@@ -13,8 +13,9 @@ fn main() -> peppygen::Result<()> {
         .init();
     let fault = Fault::default();
     let raised = fault.clone();
-    peppygen::NodeBuilder::new()
-        .run(move |params, runner| botshare_mobile_base_backbone::setup(params, runner, raised))?;
+    peppygen::NodeBuilder::new().run(move |params, runner| {
+        botshare_mobile_platform_backbone::setup(params, runner, raised)
+    })?;
 
     // The runtime has returned, so its shutdown hooks have run; exiting
     // non-zero here makes the daemon record a node that a fault ended, a

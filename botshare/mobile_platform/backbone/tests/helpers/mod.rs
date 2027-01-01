@@ -299,7 +299,7 @@ impl Rig {
                 ..Config::default()
             },
             move |params, runner| {
-                botshare_mobile_base_backbone::setup(params, runner, raised.clone())
+                botshare_mobile_platform_backbone::setup(params, runner, raised.clone())
             },
         )
         .await

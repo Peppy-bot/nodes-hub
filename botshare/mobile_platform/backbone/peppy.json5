@@ -1,8 +1,8 @@
-// botshare_mobile_base_backbone: see src/lib.rs.
+// botshare_mobile_platform_backbone: see src/lib.rs.
 {
   peppy_schema: "node/v1",
   manifest: {
-    name: "botshare_mobile_base_backbone",
+    name: "botshare_mobile_platform_backbone",
     tag: "v1",
     description: [
       "Controls the two driven wheels of the Botshare Mobile Platform. It opens no device: it is the writer of the wheels over joint_link, linked to whatever implements joint_link for them, an endpoint of the simulation's bases slot in a simulation, so it runs the same in a simulation and on hardware.",

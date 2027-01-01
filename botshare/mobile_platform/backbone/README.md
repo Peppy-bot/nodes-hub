@@ -1,4 +1,4 @@
-# botshare_mobile_base_backbone
+# botshare_mobile_platform_backbone
 
 The Botshare Mobile Platform has two driven wheels. The backbone connects its
 driver (a writer on drive_link or a client of base_motion) to the wheels. Every
@@ -464,7 +464,7 @@ initializer. `fleet` is the daemon's robot_leases target, whose `changes` and
 
 ```sh
 # Build into the node stack:
-peppy node add /path/to/nodes-hub/botshare/mobile_base/backbone -sb
+peppy node add /path/to/nodes-hub/botshare/mobile_platform/backbone -sb
 
 # A base over MCP in a simulation:
 peppy stack launch botshare_simulation --with robot_control

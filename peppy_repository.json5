@@ -6,9 +6,9 @@
         path: "base_navigator/peppy.json5"
       }
     },
-    botshare_mobile_base_backbone: {
+    botshare_mobile_platform_backbone: {
       v1: {
-        path: "botshare/mobile_base/backbone/peppy.json5"
+        path: "botshare/mobile_platform/backbone/peppy.json5"
       }
     },
     camera_geometry_check: {
