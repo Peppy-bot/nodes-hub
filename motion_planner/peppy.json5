@@ -94,12 +94,10 @@
       def_file: "apptainer.def",
     },
     parameters: {
-      // The clearance (m) every state of a path keeps from the map, the
-      // planning scene's objects and between each pair of links the
-      // self-collision model checks, which get_planning_scene reports as
-      // clearance_m: 0 or more. At or above the backbone's d_safe_m, so its
-      // guard does not slow the arm on a planned path.
-      min_clearance_m: "f64",
+      // Distances in meters, zero or more. A request can set a link's
+      // clearance from the map and scene objects independently.
+      world_clearance_m: { $type: "f64", $default: 0.0 },
+      self_clearance_m: { $type: "f64", $default: 0.0 },
       // How far (rad, or m for a prismatic joint) a start may lie outside a
       // joint limit and still be moved onto it: above 0.
       start_tolerance_rad: "f64",
@@ -188,7 +186,7 @@
       // the depth camera has reached: "free", nothing to keep clear of, or
       // "occupied". With "occupied", the arms move through space the camera
       // has seen free and space the robot itself shows clear. A voxel no ray
-      // has reached counts free when it lies within min_clearance_m plus half
+      // has reached counts free when it lies within world_clearance_m plus half
       // a voxel of a body of the robot measured there since the map was last
       // cleared: an arm's links, its fingers at their measured openings and
       // the objects attached to its grasp link, swept between the measured

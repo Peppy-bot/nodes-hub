@@ -76,8 +76,10 @@ pub const OWN_BODY_WAY_OUT: &str =
     "; move the arms to the home posture with move_to_home and plan from there";
 /// What a refused start in contact with, or inside the clearance of, the map or an object
 /// says to do.
-pub const CLEAR_OR_ALLOW_WAY_OUT: &str =
-    "; move the arms clear first, or allow the pair with set_allowed_collision";
+pub const CLEAR_OR_ALLOW_WAY_OUT: &str = "; move the arms clear first, or if either body is a \
+    scene object, allow the pair with set_allowed_collision";
+pub const INSIDE_MAP_CLEARANCE: &str =
+    " m from the map, nearer than the plan's clearance, 0.0210 m";
 
 /// OpenArm v2's model, its grippers open, as the node fits it.
 pub static OPENARM_V2: LazyLock<RobotModel<ARM_DOF, DUAL_DOF, ARMS>> =
@@ -961,6 +963,7 @@ pub fn plan_from(start: Option<&[f64]>, q: &[f64; ARM_DOF]) -> GoalRequestData {
         planner: Planner::RrtConnect.name().to_string(),
         refiner: Refiner::None.name().to_string(),
         allowed_planning_time_s: PLANNING_TIME_S,
+        link_clearances: None,
     }
 }
 
@@ -1017,6 +1020,7 @@ pub fn left_path(
         CheckJointPathArmsItem, CheckJointPathArmsItemWaypointsItem,
     };
     check_joint_path::RequestData {
+        link_clearances: None,
         arms: vec![CheckJointPathArmsItem {
             arm_name: "left_arm".to_string(),
             start_joint_positions: start.map(<[f64]>::to_vec),

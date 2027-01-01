@@ -8,6 +8,7 @@ use std::time::Duration;
 use control_core::non_negative_finite::NonNegativeFinite;
 use control_core::positive_finite::PositiveFinite;
 use control_core::time::{DurationError, duration_from_secs, wait_from_secs};
+use motion_planning_core::{Clearances, LinkClearance};
 use occupancy_map::Bounds;
 use peppygen::Parameters;
 
@@ -55,7 +56,8 @@ pub struct KnownFreeParameters {
 
 /// The planner's settings, from the node's parameters.
 pub struct Config {
-    pub min_clearance_m: f64,
+    pub world_clearance_m: f64,
+    pub self_clearance_m: f64,
     pub start_tolerance: PositiveFinite,
     /// How the map draws the robot and the objects into a depth frame's image, and labels
     /// the frame's points against them, between the depths the depth camera reports.
@@ -234,6 +236,14 @@ fn map_bounds(min: [f64; 3], max: [f64; 3]) -> Result<Bounds, ConfigError> {
 }
 
 impl Config {
+    pub fn clearances<'a>(&self, links: &'a [LinkClearance]) -> Clearances<'a> {
+        Clearances {
+            world: self.world_clearance_m,
+            own: self.self_clearance_m,
+            links,
+        }
+    }
+
     pub fn parse(params: &Parameters) -> Result<Self, ConfigError> {
         let mesh_filter = MeshFilterParameters {
             shadow_threshold: distance("shadow_threshold_m", params.shadow_threshold_m)?,
@@ -247,7 +257,8 @@ impl Config {
         let frame_interval = interval("max_update_rate_hz", params.max_update_rate_hz)?;
         let map_interval = interval("occupancy_map_rate_hz", params.occupancy_map_rate_hz)?;
         Ok(Self {
-            min_clearance_m: distance("min_clearance_m", params.min_clearance_m)?.get(),
+            world_clearance_m: distance("world_clearance_m", params.world_clearance_m)?.get(),
+            self_clearance_m: distance("self_clearance_m", params.self_clearance_m)?.get(),
             start_tolerance: positive("start_tolerance_rad", params.start_tolerance_rad)?,
             mesh_filter,
             voxel_size: positive("voxel_size_m", params.voxel_size_m)?,
@@ -542,12 +553,19 @@ pub(crate) mod tests {
             "planning_attempts is 0; it is 1 or more"
         );
         let negative = Parameters {
-            min_clearance_m: -0.01,
+            world_clearance_m: -0.01,
             ..parameters()
         };
         assert_eq!(
             refused(negative),
-            "min_clearance_m is -0.01; it is a finite distance of 0 or more (m)"
+            "world_clearance_m is -0.01; it is a finite distance of 0 or more (m)"
+        );
+        assert_eq!(
+            refused(Parameters {
+                self_clearance_m: f64::NAN,
+                ..parameters()
+            }),
+            "self_clearance_m is NaN; it is a finite distance of 0 or more (m)"
         );
         let exact = Parameters {
             start_tolerance_rad: 0.0,

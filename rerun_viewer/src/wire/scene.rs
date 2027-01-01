@@ -24,8 +24,8 @@ use crate::wire::{SERVICE_TIMEOUT, Shared, sendable, stopped};
 pub enum SceneError {
     #[error("object {id}: {reason}")]
     Object { id: String, reason: String },
-    #[error("clearance_m is {0}; a clearance is 0 m or more")]
-    Clearance(f64),
+    #[error("{field} is {value}. Send a finite distance of zero or more meters")]
+    Clearance { field: &'static str, value: f64 },
 }
 
 /// The arms as `description` names them.
@@ -45,8 +45,13 @@ pub fn parse_arms_description(description: &describe_arms::ResponseData) -> Arms
 
 /// The planning scene `data` holds.
 pub fn parse_scene(data: &get_planning_scene::ResponseData) -> Result<PlanningScene, SceneError> {
-    if !(data.clearance_m.is_finite() && data.clearance_m >= 0.0) {
-        return Err(SceneError::Clearance(data.clearance_m));
+    for (field, value) in [
+        ("world_clearance_m", data.world_clearance_m),
+        ("self_clearance_m", data.self_clearance_m),
+    ] {
+        if !value.is_finite() || value < 0.0 {
+            return Err(SceneError::Clearance { field, value });
+        }
     }
     let objects = data
         .objects
@@ -111,7 +116,8 @@ pub fn parse_scene(data: &get_planning_scene::ResponseData) -> Result<PlanningSc
             .iter()
             .map(|pair| (pair.name_a.clone(), pair.name_b.clone()))
             .collect(),
-        clearance_m: data.clearance_m,
+        world_clearance_m: data.world_clearance_m,
+        self_clearance_m: data.self_clearance_m,
     })
 }
 
@@ -343,6 +349,7 @@ pub(crate) mod tests {
             vec![],
             vec![],
             0.04,
+            0.01,
             0.02,
         )
     }
@@ -389,7 +396,8 @@ pub(crate) mod tests {
                 "openarm_right_finger".to_string()
             )]
         );
-        assert_eq!(parsed.clearance_m, 0.04);
+        assert_eq!(parsed.world_clearance_m, 0.04);
+        assert_eq!(parsed.self_clearance_m, 0.01);
     }
 
     #[test]
@@ -439,8 +447,23 @@ pub(crate) mod tests {
             Err(SceneError::Object { id, .. }) if id == "brain/lime_1"
         ));
         let mut data = scene(vec![]);
-        data.clearance_m = -0.1;
-        assert_eq!(parse_scene(&data), Err(SceneError::Clearance(-0.1)));
+        data.world_clearance_m = -0.1;
+        assert_eq!(
+            parse_scene(&data),
+            Err(SceneError::Clearance {
+                field: "world_clearance_m",
+                value: -0.1,
+            })
+        );
+        data.world_clearance_m = 0.0;
+        data.self_clearance_m = f64::INFINITY;
+        assert_eq!(
+            parse_scene(&data),
+            Err(SceneError::Clearance {
+                field: "self_clearance_m",
+                value: f64::INFINITY,
+            })
+        );
     }
 
     #[test]

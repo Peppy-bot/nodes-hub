@@ -1,5 +1,5 @@
 //! The planning scene of the motion planner: its objects as their shapes, the objects an
-//! arm carries, the pairs allowed to touch, and the shell of the clearance around each
+//! arm carries, the pairs allowed to touch, and the shell of the world clearance around each
 //! shape.
 
 use frame_tree::Transform;
@@ -73,17 +73,17 @@ pub struct PlanningScene {
     pub attached: Vec<AttachedObject>,
     /// Each pair once, the first name before the second in sort order.
     pub allowed_pairs: Vec<(String, String)>,
-    /// The clearance (m) a plan keeps from each object.
-    pub clearance_m: f64,
+    pub world_clearance_m: f64,
+    pub self_clearance_m: f64,
 }
 
 impl PlanningScene {
-    /// The scene with nothing in it and the clearance of `other`: what the first read of
-    /// a scene is compared with, so that it logs its objects and pairs and not its
-    /// clearance.
+    /// The first read compares against an empty scene with the same clearances,
+    /// so it logs just the objects and pairs.
     pub fn empty_like(other: &PlanningScene) -> Self {
         Self {
-            clearance_m: other.clearance_m,
+            world_clearance_m: other.world_clearance_m,
+            self_clearance_m: other.self_clearance_m,
             ..Self::default()
         }
     }
@@ -266,16 +266,18 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn an_empty_scene_like_another_keeps_its_clearance_only() {
+    fn an_empty_scene_like_another_keeps_its_clearances_only() {
         let scene = PlanningScene {
             objects: vec![boxed("table", [0.5, 0.0, 0.0])],
             attached: vec![],
             allowed_pairs: vec![("table".to_string(), "openarm_left_tcp".to_string())],
-            clearance_m: 0.04,
+            world_clearance_m: 0.04,
+            self_clearance_m: 0.01,
         };
         let empty = PlanningScene::empty_like(&scene);
         assert!(empty.objects.is_empty() && empty.allowed_pairs.is_empty());
-        assert_eq!(empty.clearance_m, 0.04);
+        assert_eq!(empty.world_clearance_m, 0.04);
+        assert_eq!(empty.self_clearance_m, 0.01);
     }
 
     #[test]

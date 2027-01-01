@@ -415,7 +415,8 @@ pub fn scene_response(snapshot: SceneSnapshot, frame: String, timestamp: SystemT
         objects,
         attached_objects,
         allowed_pairs,
-        snapshot.clearance_m,
+        snapshot.world_clearance_m,
+        snapshot.self_clearance_m,
         snapshot.voxel_size_m,
     )
 }

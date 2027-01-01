@@ -1,5 +1,5 @@
 //! The planning scene: each object as its shapes with its id as a label, each carried
-//! object at its arm's grasp point, a shell of the clearance around each shape, the
+//! object at its arm's grasp point, a shell of the world clearance around each shape, the
 //! allowed pairs, and the log of the changes.
 
 use std::collections::BTreeSet;
@@ -26,7 +26,7 @@ const ATTACHED_LOOK: Look = Look {
     color: [240, 50, 230, 255],
     wireframe: false,
 };
-/// The clearance around a shape: a red wireframe.
+/// The configured world clearance around a shape in red wireframe.
 const SHELL_LOOK: Look = Look {
     color: [230, 25, 75, 255],
     wireframe: true,
@@ -59,7 +59,7 @@ pub fn draw_scene(
     canvas.set_time(at);
     let mut drawing = SceneDrawing {
         canvas,
-        clearance_m: scene.clearance_m,
+        world_clearance_m: scene.world_clearance_m,
         drawn: BTreeSet::new(),
     };
     for object in &scene.objects {
@@ -124,7 +124,7 @@ pub fn draw_scene(
 /// One drawing of a scene: the entities drawn so far.
 struct SceneDrawing<'a> {
     canvas: &'a dyn Canvas,
-    clearance_m: f64,
+    world_clearance_m: f64,
     drawn: BTreeSet<String>,
 }
 
@@ -145,8 +145,8 @@ impl SceneDrawing<'_> {
                 shape,
                 look,
             );
-            if self.clearance_m > 0.0 {
-                let grown = shell(shape, self.clearance_m);
+            if self.world_clearance_m > 0.0 {
+                let grown = shell(shape, self.world_clearance_m);
                 self.draw(
                     part_path(shell_parent, id, "shell", index, &grown),
                     &grown,
@@ -201,7 +201,8 @@ mod tests {
             objects,
             attached,
             allowed_pairs: vec![],
-            clearance_m: 0.04,
+            world_clearance_m: 0.04,
+            self_clearance_m: 0.01,
         }
     }
 
@@ -445,11 +446,11 @@ mod tests {
     }
 
     #[test]
-    fn the_shells_go_when_the_clearance_goes_to_zero() {
+    fn the_shells_go_when_the_world_clearance_goes_to_zero() {
         let before = scene_with(vec![boxed("table", [0.5, 0.0, 0.0])], vec![]);
         let (_, drawn_before) = draw(&before, &BTreeSet::new());
         let mut after = before.clone();
-        after.clearance_m = 0.0;
+        after.world_clearance_m = 0.0;
         let (canvas, _) = draw(&after, &drawn_before);
         assert_eq!(
             cleared_paths(&canvas),
@@ -458,9 +459,9 @@ mod tests {
     }
 
     #[test]
-    fn no_shell_is_drawn_without_a_clearance() {
+    fn no_shell_is_drawn_without_a_world_clearance() {
         let mut scene = scene_with(vec![boxed("table", [0.5, 0.0, 0.0])], vec![]);
-        scene.clearance_m = 0.0;
+        scene.world_clearance_m = 0.0;
         let canvas = FakeCanvas::default();
         draw_scene(
             &canvas,
