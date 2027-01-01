@@ -664,6 +664,33 @@ async fn a_held_arm_command_counts_until_the_window_ends_without_replaying() -> 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelling_between_ticks_holds_the_arm_despite_a_setpoint_during_its_move()
+-> peppygen::Result<()> {
+    let mut rig = Rig::start(0.).await?;
+    let mut request = arm("left_arm", rig.left);
+    request.joint_positions[6] = rig.left[6] - 0.05;
+    let goal =
+        move_arm_joints::send_goal(&rig.harness, &request, DEFAULT_FEEDBACK_BOUND, BUDGET).await?;
+    assert!(goal.accepted, "{:?}", goal.refusal);
+    rig.advance(5).await?;
+    assert!(command_at!(rig.left_arm.joint_setpoints, rig.now()).positions[6] < rig.left[6]);
+
+    let _writer = send_held_arm_command(&rig).await?;
+    goal.cancel_goal(BUDGET).await?;
+    let result = goal.get_result(BUDGET).await?.outcome;
+    assert!(
+        matches!(result, move_arm_joints::ResultOutcome::Cancelled { .. }),
+        "{result:?}"
+    );
+    rig.advance(5).await?;
+    assert_eq!(
+        command_at!(rig.left_arm.joint_setpoints, rig.now()).positions,
+        rig.left
+    );
+    rig.harness.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn manual_arm_control_excludes_both_lift_and_drive() -> peppygen::Result<()> {
     let mut rig = Rig::start(0.).await?;
     let writer = send_arm_command(&rig).await?;

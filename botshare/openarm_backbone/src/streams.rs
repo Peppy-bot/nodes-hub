@@ -184,7 +184,7 @@ async fn follow_states<Raw, Parsed>(
         what,
         runner.cancellation_token().cancelled(),
         next_state,
-        ready,
+        |_, state| ready(state),
         move |arm, state| {
             latest[arm].send_replace(Some(state));
         },
@@ -354,7 +354,7 @@ async fn follow_both<Raw, Parsed, Reason: Display, Parsing>(
     what: &'static str,
     cancelled: impl Future<Output = ()>,
     mut next_message: impl AsyncFnMut() -> Received<Raw>,
-    parse: impl Fn(Raw) -> Parsing,
+    parse: impl Fn(ArmId, Raw) -> Parsing,
     take: impl Fn(ArmId, Parsed),
 ) where
     Parsing: Future<Output = Result<Parsed, Reason>>,
@@ -370,7 +370,7 @@ async fn follow_both<Raw, Parsed, Reason: Display, Parsing>(
             })
     };
     receive(what, cancelled, named_errors, async move |(arm, raw)| {
-        match parse(raw).await {
+        match parse(arm, raw).await {
             Ok(parsed) => take(arm, parsed),
             Err(reason) => {
                 if reject_warn.admit() {
@@ -398,12 +398,13 @@ async fn follow_leaders<Raw, Command, Reason: Display, Parsing>(
     Parsing: Future<Output = Result<Command, Reason>>,
 {
     let incoming = motion.clone();
+    let writers = leaders.clone();
     follow_both(
         what,
         cancelled,
         next_command,
-        move |(turn, raw)| {
-            let arrival = incoming.arrival();
+        move |arm, (turn, raw)| {
+            let arrival = incoming.arrival(&writers[arm]);
             let parsing = parse(raw);
             async move { parsing.await.map(|command| (arrival, turn, command)) }
         },

@@ -35,6 +35,7 @@ type Geometry = SelfCollisionModel<ARM_DOF, ARMS>;
 // robot. Only a followed setpoint can drive the coordinator's command watch.
 #[derive(Clone, Default)]
 pub struct LimbWriter {
+    pub slot: MoveSlot,
     pub arrived: LeaderActivity,
     pub followed: LeaderActivity,
 }
@@ -48,8 +49,6 @@ pub struct Arrival {
 pub struct Limbs {
     pub arms: PerArm<watch::Receiver<Option<ArmState>>, ARMS>,
     pub grippers: PerArm<watch::Receiver<Option<GripperState>>, ARMS>,
-    pub arm_slots: PerArm<MoveSlot, ARMS>,
-    pub gripper_slots: PerArm<MoveSlot, ARMS>,
     pub arm_activity: PerArm<LimbWriter, ARMS>,
     pub gripper_activity: PerArm<LimbWriter, ARMS>,
     pub home: PerArm<JointVec, ARMS>,
@@ -192,13 +191,7 @@ impl State {
     }
 
     fn planned(&self) -> bool {
-        self.pending_arms > 0
-            || self
-                .limbs
-                .arm_slots
-                .iter()
-                .chain(self.limbs.gripper_slots.iter())
-                .any(MoveSlot::is_claimed)
+        self.pending_arms > 0 || self.writers().any(|writer| writer.slot.is_claimed())
     }
 
     fn writers(&self) -> impl Iterator<Item = &LimbWriter> {
@@ -293,11 +286,12 @@ impl Motion {
         }
     }
 
-    pub fn arrival(&self) -> Arrival {
+    pub fn arrival(&self, writer: &LimbWriter) -> Arrival {
         let resets = self.clock.steps_back();
         let at = self.clock.monotonic();
         let s = lock_ignoring_poison(&self.state);
-        let epoch = self.arm_ready(&s, false).is_ok().then_some(s.epoch);
+        let epoch =
+            (!writer.slot.is_claimed() && self.arm_ready(&s, false).is_ok()).then_some(s.epoch);
         Arrival { at, resets, epoch }
     }
 
@@ -448,6 +442,7 @@ impl Motion {
         };
         note(&writer.arrived);
         if arrival.epoch == Some(s.epoch)
+            && !writer.slot.is_claimed()
             && writer.arrived.streaming(self.clock.monotonic())
             && self.arm_ready(&s, true).is_ok()
         {

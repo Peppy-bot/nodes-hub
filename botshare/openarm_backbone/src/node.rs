@@ -4,7 +4,6 @@ use std::time::{Duration, SystemTime};
 
 use control_core::fault::Fault;
 use control_core::halt::serve_once_listed;
-use control_core::move_slot::MoveSlot;
 use control_core::positive_finite::{NotPositiveFinite, PositiveFinite};
 use control_core::robot_tree::{Placer, RobotTree};
 use control_core::serving;
@@ -528,14 +527,14 @@ fn run(
     let measured_txs = PerArm::from_fn(|_| watch::channel(None).0);
     let gripper_state_txs = PerArm::from_fn(|_| watch::channel(None).0);
     let (request_tx, request_rx) = mpsc::channel(8);
-    let move_slots = PerArm::from_fn(|_| MoveSlot::default());
-    let gripper_move_slots = PerArm::from_fn(|_| MoveSlot::default());
     let fresh = PerArm::from_fn(|_| Arc::new(AtomicBool::new(false)));
     let gripper_fresh = PerArm::from_fn(|_| Arc::new(AtomicBool::new(false)));
     let (config_tx, config_rx) = watch::channel(launch_config);
 
     let arm_activity = PerArm::from_fn(|_| LimbWriter::default());
     let gripper_activity = PerArm::from_fn(|_| LimbWriter::default());
+    let move_slots = PerArm::from_fn(|arm| arm_activity[arm].slot.clone());
+    let gripper_move_slots = PerArm::from_fn(|arm| gripper_activity[arm].slot.clone());
     let (goal_txs, channels) = PerArm::from_fn(|arm| {
         let (goal_tx, goals) = goal_queue(1);
         let (gripper_goal_tx, gripper_goals) = goal_queue(1);
@@ -562,8 +561,6 @@ fn run(
     let limbs = Limbs {
         arms: PerArm::from_fn(|i| measured_txs[i].subscribe()),
         grippers: PerArm::from_fn(|i| gripper_state_txs[i].subscribe()),
-        arm_slots: move_slots.clone(),
-        gripper_slots: gripper_move_slots.clone(),
         arm_activity: arm_activity.clone(),
         gripper_activity: gripper_activity.clone(),
         home,
