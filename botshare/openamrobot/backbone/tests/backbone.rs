@@ -5,7 +5,8 @@ mod helpers;
 use std::error::Error;
 use std::time::Duration;
 
-use helpers::{BUDGET, Limb, MODEL, Rig, boot, command_at};
+use control_core::drive_link;
+use helpers::{BUDGET, Limb, MODEL, Rig, STEP_NS, boot, command_at};
 use peppygen::fixtures::consumed_topics::{
     drive_link::drive_setpoints, leader_left_arm::joint_setpoints,
 };
@@ -581,6 +582,11 @@ async fn an_old_home_sample_cannot_clear_a_newer_extended_arm() -> peppygen::Res
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_stop_holds_the_drive_writer_and_arm_in_either_order() -> peppygen::Result<()> {
+    // A setpoint stamped at the stop can arrive one stream window later.
+    // Its arrival holds the stop for another full window, including the last tick.
+    const WINDOW_TICKS: u64 = drive_link::WINDOW_NS as u64 / STEP_NS;
+    const LATEST_RELEASE_TICK: u64 = 2 * WINDOW_TICKS + 1;
+
     enum Order {
         Arm,
         Drive,
@@ -630,20 +636,18 @@ async fn one_stop_holds_the_drive_writer_and_arm_in_either_order() -> peppygen::
                 "{result:?}"
             );
         }
-        // The last command from the navigator can arrive during the stop.
+
         publisher.publish(&rig.forward(epoch)).await?;
-        // Follow the arm across the entire stop, including the end of the
-        // drive link's half-second hold.
-        for tick in 1..=65 {
+        for tick in 1..=LATEST_RELEASE_TICK {
             let state = rig.step().await?;
             assert_eq!(
                 rig.left_command.as_ref().expect("live left arm").positions,
                 rig.left
             );
-            if tick == 1 {
+            if tick <= WINDOW_TICKS {
                 assert_eq!(state.follow_state, "robot_stop");
             }
-            if tick == 65 {
+            if tick == LATEST_RELEASE_TICK {
                 assert_eq!(state.follow_state, "following");
                 assert_eq!(state.mode, "standing");
             }
