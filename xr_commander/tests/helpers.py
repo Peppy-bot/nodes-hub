@@ -24,7 +24,13 @@ from control_core_py_testing.fleet import (
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 from peppygen.clock import PeppyClock
-from peppygen.consumed_services.fleet import check_move, release, take
+from peppygen.consumed_services.fleet import (
+    check_move,
+    end_take_over,
+    release,
+    take,
+    take_over,
+)
 from peppygen.consumed_services.robot_stop import stop
 from peppygen.consumed_topics.base import drive_states
 from peppygen.consumed_topics.color_cameras import video_stream as color_video_stream
@@ -728,6 +734,7 @@ class FakeCalls:
         self.take_outcome: Outcome = AGREED
         self.check_outcome: Outcome = Answered(FIRST_REVISION)
         self.release_outcome: Outcome = AGREED
+        self.take_over_outcome: Outcome = AGREED
         # The takes that wait for the test's answer, from `takes_on_cue` on.
         self._takes_on_cue: OnCue | None = None
 
@@ -748,6 +755,16 @@ class FakeCalls:
         self._log.append(("release", robot))
         await asyncio.sleep(0)
         return self.release_outcome
+
+    async def take_over(self, robot, number):
+        self._log.append(("take_over", robot, number))
+        await asyncio.sleep(0)
+        return self.take_over_outcome
+
+    async def end_take_over(self, robot, number):
+        self._log.append(("end_take_over", robot, number))
+        await asyncio.sleep(0)
+        return AGREED
 
     async def check_move(self, *, robot=None, instance=None):
         self._log.append(("check_move", robot or instance))
@@ -965,6 +982,8 @@ def driver_on_the_wire(
             h.node_runner,
             take_module=take,
             release_module=release,
+            take_over_module=take_over,
+            end_take_over_module=end_take_over,
             check_move_module=check_move,
             timing=WIRE_TIMING,
         ),
@@ -986,6 +1005,28 @@ async def daemon_answers_take(daemon, robot: str, refusal: str | None = None):
         await responder.respond()
     else:
         await responder.respond_failure(take.FailureKind.LEASED, refusal)
+
+
+async def daemon_answers_take_over(
+    daemon, robot: str, number: int, refusal: str | None = None
+) -> None:
+    """The mock daemon's answer to the next take-over, the headset's `number`
+    of `robot` under its lease name: a yes, or `refusal`."""
+    request, responder = await daemon.take_over.next_request(CALL_S)
+    asked = (request.robot, request.name, request.number)
+    assert asked == (robot, LEASE_NAME, number)
+    if refusal is None:
+        await responder.respond()
+    else:
+        await responder.respond_failure(take_over.FailureKind.TAKEN_OVER, refusal)
+
+
+async def daemon_answers_end_take_over(daemon, robot: str, number: int) -> None:
+    """The mock daemon's yes to the next end of a take-over, `number` of
+    `robot`."""
+    request, responder = await daemon.end_take_over.next_request(CALL_S)
+    assert (request.robot, request.number) == (robot, number)
+    await responder.respond()
 
 
 async def backbone_answers_stop(stops, stopped: list[str]) -> None:

@@ -10,7 +10,7 @@
     description: [
       "A teleoperation leader driven from a WebXR headset, for any robot. It needs a headset whose browser reaches its HTTPS page; it opens no device on its host.",
       "It streams a Cartesian setpoint per hand on pose_link and an opening per hand on gripper_link to the robot it drives, and the velocity of its thumbsticks on drive_link to that robot's base within the limits that the base's drive_states give, each under the write access of the arm, the gripper or the base it drives, relays bound cameras into the headset as WebRTC tracks, and publishes where its page is: the page's URLs. The robot card on its page chooses the robot the hands drive, else the robot they drive while it stays linked, else the first robot linked. The deadman is the grip button, per hand for an arm and either grip for the base; released streams the measured pose, or zero velocity, for a quarter second, then nothing: the arm holds, and the base comes to rest.",
-      "The headset holds the robot lease of the robot a person drives: a squeeze takes it, takes the write access of what it drives, a hand's arm and its gripper together or the base, and stops the moves in flight on that robot. A hand then starts from the arm's measured pose, and streams nothing while it has no fresh one. A squeeze that is refused the write access, since another node drives the arm, the gripper or the base, gives back what it took and moves nothing, and leaves what the other hand and the base do as it is. The headset gives the write access back after the release burst of the hand or of the base. It releases the lease after the release burst of the last hand or of the base, once every write access is back and no posture move of its own runs. It drives only the robots of the fleet listing.",
+      "The headset holds the robot lease of the robot a person drives: a squeeze takes it, takes the write access of what it drives, a hand's arm and its gripper together or the base, and stops the moves in flight on that robot. A hand then starts from the arm's measured pose, and streams nothing while it has no fresh one. A squeeze that is refused the write access, since another node drives the arm, the gripper or the base, gives back what it took and moves nothing, and leaves what the other hand and the base do as it is. The headset gives the write access back after the release burst of the hand or of the base. It releases the lease after the release burst of the last hand or of the base, once every write access is back and no posture move of its own runs. While another client opened its lease of the robot for a take-over, the headset takes the robot over in place of the lease, and is refused while another commander has it taken over. It drives only the robots of the fleet listing.",
     ],
     labels: [
       "teleop",
@@ -105,10 +105,13 @@
         { link_id: "sensor_streams", name: "release" },
         // Ends the planned moves in flight on the robot a squeeze takes.
         { link_id: "robot_stop", name: "stop" },
-        // The lease of the robot a person drives, and whether the headset
-        // may move a robot whose lease is open or that it calls.
+        // The lease of the robot a person drives, the take-over of a robot
+        // whose lease another client opened, and whether the headset may
+        // move such a robot or one that it calls.
         { link_id: "fleet", name: "take" },
         { link_id: "fleet", name: "release" },
+        { link_id: "fleet", name: "take_over" },
+        { link_id: "fleet", name: "end_take_over" },
         { link_id: "fleet", name: "check_move" },
       ],
     },

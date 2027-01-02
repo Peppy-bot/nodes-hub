@@ -34,8 +34,8 @@ from xr_commander.bus import (
     outcome_of,
 )
 
-# The name of the headset's leases, which every refusal of another client
-# gives.
+# The name of the headset's leases and take-overs, which every refusal of
+# another client gives.
 LEASE_NAME = "driven from the headset"
 
 # What a squeeze, a press or a release meets while the daemon does not
@@ -235,6 +235,8 @@ class FleetCalls:
         *,
         take_module: ModuleType,
         release_module: ModuleType,
+        take_over_module: ModuleType,
+        end_take_over_module: ModuleType,
         check_move_module: ModuleType,
         timing: Timing,
     ) -> None:
@@ -242,6 +244,8 @@ class FleetCalls:
         self._daemon = take_module.bound_producer(node_runner)
         self._take = take_module
         self._release = release_module
+        self._take_over = take_over_module
+        self._end_take_over = end_take_over_module
         self._check_move = check_move_module
         self._timeout_s = timing.call_timeout_s
 
@@ -253,16 +257,33 @@ class FleetCalls:
         )
         return await outcome_of(call, self._take.Failure, f"take of {robot}")
 
+    async def take_over(self, robot: str, number: int) -> Outcome:
+        """Take `robot` over under another client's open lease, as the
+        headset's take-over `number` of it, under `LEASE_NAME`."""
+        request = self._take_over.Request(robot=robot, name=LEASE_NAME, number=number)
+        call = self._take_over.poll(
+            self._node_runner, self._daemon, request, self._timeout_s
+        )
+        return await outcome_of(call, self._take_over.Failure, f"take-over of {robot}")
+
     async def release(self, robot: str) -> Outcome:
         """Release the lease of `robot`; a refusal is logged."""
         request = self._release.Request(robot=robot)
-        call = self._release.poll(
-            self._node_runner, self._daemon, request, self._timeout_s
-        )
-        released = await outcome_of(call, self._release.Failure, f"release of {robot}")
-        if isinstance(released, Failed):
-            log(f"release of {robot} refused: {released.cause}")
-        return released
+        return await self._give_back(self._release, request, f"release of {robot}")
+
+    async def end_take_over(self, robot: str, number: int) -> Outcome:
+        """End the headset's take-over `number` of `robot` and each one before
+        it; a refusal is logged."""
+        request = self._end_take_over.Request(robot=robot, number=number)
+        what = f"end of the take-over of {robot}"
+        return await self._give_back(self._end_take_over, request, what)
+
+    async def _give_back(self, module: ModuleType, request, what: str) -> Outcome:
+        call = module.poll(self._node_runner, self._daemon, request, self._timeout_s)
+        given_back = await outcome_of(call, module.Failure, what)
+        if isinstance(given_back, Failed):
+            log(f"{what} refused: {given_back.cause}")
+        return given_back
 
     async def check_move(
         self, *, robot: str | None = None, instance: str | None = None

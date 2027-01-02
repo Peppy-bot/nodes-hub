@@ -10,7 +10,13 @@ from control_core_py.robot_leases import LeaseEventKind
 from control_core_py_testing.clock import ManualClock
 from control_core_py_testing.fleet import ScriptedLease, lease_feedback
 from peppygen.consumed_actions.fleet import changes, lease
-from peppygen.consumed_services.fleet import check_move, release, take
+from peppygen.consumed_services.fleet import (
+    check_move,
+    end_take_over,
+    release,
+    take,
+    take_over,
+)
 from peppygen.consumed_services.robot_stop import stop
 
 from tests.helpers import (
@@ -23,6 +29,8 @@ from tests.helpers import (
     RETRY_S,
     accept_both,
     boot,
+    daemon_answers_end_take_over,
+    daemon_answers_take_over,
     eventually,
     fleet_feedback,
     fleet_view,
@@ -425,6 +433,8 @@ def calls_of(h, call_timeout_s=CALL_S) -> FleetCalls:
         h.node_runner,
         take_module=take,
         release_module=release,
+        take_over_module=take_over,
+        end_take_over_module=end_take_over,
         check_move_module=check_move,
         timing=Timing(call_timeout_s=call_timeout_s),
     )
@@ -456,6 +466,25 @@ async def test_a_take_carries_the_lease_name_and_a_refusal_names_the_holder():
 
         taken, _ = await asyncio.gather(calls.take("alpha"), agree())
         assert isinstance(taken, Answered)
+
+
+async def test_a_take_over_carries_its_number_and_a_refusal_names_the_commander():
+    async with boot() as h:
+        calls = calls_of(h)
+        daemon = h.mocks.deps.fleet
+        taken_over = (
+            "robot `alpha` is taken over by `waldo_commander_inst` on `core` under the"
+            " name `driven by hand from Waldo`"
+        )
+        refused, _ = await asyncio.gather(
+            calls.take_over("alpha", 1),
+            daemon_answers_take_over(daemon, "alpha", 1, taken_over),
+        )
+        assert refused == Failed(taken_over)
+        agreed, _ = await asyncio.gather(
+            calls.take_over("alpha", 2), daemon_answers_take_over(daemon, "alpha", 2)
+        )
+        assert isinstance(agreed, Answered)
 
 
 async def test_a_move_check_asks_by_robot_or_by_instance_and_gives_the_refusal():
@@ -517,6 +546,30 @@ async def test_a_release_is_answered_or_refused():
         assert refused == Failed("the lease ended at the halt")
 
 
+async def test_the_end_of_a_take_over_is_answered_or_refused(capsys):
+    async with boot() as h:
+        daemon = h.mocks.deps.fleet
+        calls = calls_of(h)
+        ended, _ = await asyncio.gather(
+            calls.end_take_over("alpha", 3),
+            daemon_answers_end_take_over(daemon, "alpha", 3),
+        )
+        assert isinstance(ended, Answered)
+
+        async def refuse():
+            _, responder = await daemon.end_take_over.next_request(CALL_S)
+            await responder.respond_failure(
+                end_take_over.FailureKind.PRECONDITION_FAILED, "no lease goal runs"
+            )
+
+        refused, _ = await asyncio.gather(calls.end_take_over("alpha", 3), refuse())
+        assert refused == Failed("no lease goal runs")
+        assert (
+            "end of the take-over of alpha refused: no lease goal runs"
+            in capsys.readouterr().out
+        )
+
+
 async def test_each_call_the_daemon_does_not_answer_ends_unanswered():
     async with boot() as h:
         calls = calls_of(h, call_timeout_s=SILENT_CALL_S)
@@ -525,6 +578,10 @@ async def test_each_call_the_daemon_does_not_answer_ends_unanswered():
         assert (await mock.take.next_request(CALL_S))[0].robot == "alpha"
         assert await calls.release("alpha") == Unanswered()
         assert (await mock.release.next_request(CALL_S))[0].robot == "alpha"
+        assert await calls.take_over("alpha", 1) == Unanswered()
+        assert (await mock.take_over.next_request(CALL_S))[0].number == 1
+        assert await calls.end_take_over("alpha", 1) == Unanswered()
+        assert (await mock.end_take_over.next_request(CALL_S))[0].number == 1
         assert await calls.check_move(robot="alpha") == Unanswered()
         assert (await mock.check_move.next_request(CALL_S))[0].robot == "alpha"
 
