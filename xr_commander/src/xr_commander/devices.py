@@ -225,6 +225,25 @@ def _parse_hand(value: object) -> Hand | None:
         return None
 
 
+def head_tracked(devices: list[object]) -> bool:
+    """Whether a headset session gave the head a pose in this frame.
+
+    The page sends frames from the press on Start, so also while the browser
+    still asks whether the session may start, and when no session can. The
+    head of such a frame is at the origin of the tracking space, which lies on
+    the floor or where the session starts: no tracked head is exactly there.
+    """
+    for device in devices:
+        if not isinstance(device, dict) or device.get("role") != "head":
+            continue
+        try:
+            head = _parse_pose(device["pose"])
+        except (ValueError, KeyError, TypeError):
+            return False
+        return any(coordinate != 0.0 for coordinate in head.position.position)
+    return False
+
+
 def parse_hands(devices: list[object]) -> dict[Hand, HandSample]:
     """The tracked controllers in one frame, keyed by handedness.
 

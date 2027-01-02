@@ -55,6 +55,7 @@ from peppygen.consumed_topics.rgbd_cameras import (
 from peppygen.consumed_topics.right_arm import pose_states as right_arm_pose_states
 from peppygen.emitted_topics.base import drive_setpoints as base_drive_setpoints
 from peppygen.emitted_topics.headset import page as headset_page_topic
+from peppygen.emitted_topics.headset import state as headset_state_topic
 from peppygen.emitted_topics.left_arm import pose_setpoints as left_arm_pose_setpoints
 from peppygen.emitted_topics.left_gripper import (
     gripper_setpoints as left_gripper_setpoints,
@@ -81,6 +82,7 @@ from xr_commander import (
     drive,
     fleet,
     grip_world,
+    headset_state,
     motor_health,
     page,
     panel,
@@ -320,6 +322,16 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
             )
         ),
         asyncio.create_task(robot_choice.follow_robot_states(robot_states, token)),
+        asyncio.create_task(
+            headset_state.publish_state(
+                node_runner,
+                headset_state_topic,
+                functools.partial(
+                    headset_state.headset_state, session, settings.stale_timeout_s
+                ),
+                token,
+            )
+        ),
     ]
     tasks.extend(
         asyncio.create_task(
