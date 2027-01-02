@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import socket
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -20,12 +21,19 @@ import uvicorn
 from fastapi import APIRouter, FastAPI
 from teleop_xr.config import TeleopSettings, ViewConfig
 from teleop_xr.video_stream import VideoSource
+from uvicorn.protocols.http.auto import AutoHTTPProtocol
 
 from xr_commander.bus import MACHINE_CLOCK, log
-from xr_commander.devices import XrFrame, parse_hands
+from xr_commander.devices import XrFrame, head_tracked, parse_hands
+from xr_commander.open_pages import OpenPages
 
 _SERVER_START_TIMEOUT_S = 5.0
 _SERVER_STOP_TIMEOUT_S = 2.0
+# A page's connection is probed after this silence, and ended when nothing
+# answers for `_PEER_TIMEOUT_S`.
+_PEER_PROBE_IDLE_S = 10
+_PEER_PROBE_PERIOD_S = 5
+_PEER_TIMEOUT_S = 25
 
 
 def include_router_first(app: FastAPI, router: APIRouter) -> None:
@@ -39,6 +47,23 @@ def include_router_first(app: FastAPI, router: APIRouter) -> None:
     appended = app.router.routes[appended_from:]
     del app.router.routes[appended_from:]
     app.router.routes[:0] = appended
+
+
+class _PageConnection(AutoHTTPProtocol):
+    """A browser's connection, ended when its machine falls silent. A headset
+    that is switched off, sleeps or leaves the network closes nothing, and its
+    page would stay open here for as long as the node runs."""
+
+    def connection_made(self, transport) -> None:
+        connection = transport.get_extra_info("socket")
+        connection.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        for option, value in (
+            (socket.TCP_KEEPIDLE, _PEER_PROBE_IDLE_S),
+            (socket.TCP_KEEPINTVL, _PEER_PROBE_PERIOD_S),
+            (socket.TCP_USER_TIMEOUT, _PEER_TIMEOUT_S * 1000),
+        ):
+            connection.setsockopt(socket.IPPROTO_TCP, option, value)
+        super().connection_made(transport)
 
 
 def _log_failure(shown: concurrent.futures.Future) -> None:
@@ -101,9 +126,11 @@ class XrSession:
         self._teleop = teleop_xr.Teleop(self._settings, video_sources=video_sources)
         self._teleop.subscribe(self._on_xr_update)
 
+        self._pages = OpenPages(self._teleop.app)
         self._server = uvicorn.Server(
             uvicorn.Config(
-                self._teleop.app,
+                self._pages,
+                http=_PageConnection,
                 host=host,
                 port=port,
                 ssl_certfile=str(tls_cert_path),
@@ -121,16 +148,22 @@ class XrSession:
 
     def _on_xr_update(self, _pose, message) -> None:
         devices = (message or {}).get("devices") or []
-        frame = XrFrame(
-            received_monotonic_s=MACHINE_CLOCK.monotonic(),
-            hands=parse_hands(devices),
-        )
+        hands = parse_hands(devices)
+        if not hands and not head_tracked(devices):
+            return
+        frame = XrFrame(received_monotonic_s=MACHINE_CLOCK.monotonic(), hands=hands)
         with self._lock:
             self._latest = frame
 
     def latest(self) -> XrFrame | None:
+        """The newest frame that a headset session sent, None before the
+        first."""
         with self._lock:
             return self._latest
+
+    def page_open(self) -> bool:
+        """Whether a browser has the page open."""
+        return self._pages.any()
 
     def serve(self, router: APIRouter) -> None:
         """Serve `router` ahead of every route teleop_xr mounts, from the
