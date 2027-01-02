@@ -13,6 +13,7 @@ from xr_commander.devices import (
     fresh_sample,
     gripper_opening,
     hand_squeezing,
+    head_tracked,
     parse_hands,
     past_rest_band,
 )
@@ -34,6 +35,44 @@ def test_both_controllers_are_parsed_and_the_head_is_ignored():
     assert hands["left"].trigger == pytest.approx(0.25)
     assert hands["right"].squeezing is False
     assert hands["right"].pose.position.position == (0.0, 2.0, 0.0)
+
+
+def head(position, orientation=None):
+    """The head as the page sends it in an `xr_state` frame."""
+    return {
+        "role": "head",
+        "handedness": "none",
+        "pose": {
+            "position": dict(zip("xyz", position, strict=True)),
+            "orientation": orientation or {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0},
+        },
+    }
+
+
+def test_a_head_that_left_the_origin_is_tracked():
+    # Forward-left-up: a standing head is above the floor.
+    assert head_tracked([controller("left"), head((0.0, 0.0, 1.6))])
+    # A tracking space that starts at the head itself.
+    assert head_tracked([head((0.0, 1e-6, 0.0))])
+
+
+@pytest.mark.parametrize(
+    "devices",
+    [
+        # What the page sends before its session starts.
+        [head((0.0, 0.0, 0.0))],
+        [head((-0.0, 0.0, -0.0))],
+        [],
+        [controller("left", position=(1.0, 0.0, 0.0))],
+        ["head"],
+        [{"role": "head"}],
+        [{"role": "head", "pose": None}],
+        [head((0.0, math.nan, 1.6))],
+        [head((0.0, 0.0, 1.6), {"x": 0.0, "y": 0.0, "z": 0.0, "w": 0.0})],
+    ],
+)
+def test_a_head_without_a_pose_of_its_own_is_untracked(devices):
+    assert not head_tracked(devices)
 
 
 def test_a_device_missing_its_grip_pose_or_gamepad_is_simply_untracked():

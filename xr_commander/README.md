@@ -317,16 +317,37 @@ the next episode records as, so the label is visible without taking the
 headset off. Its alert and motor sections appear only while something is
 wired to them.
 
-### Where the page is, on the wire
+### Where the page is and how far the headset is, on the wire
 
-The node publishes the `page` topic of the `headset/v1` contract so
-someone not wearing the headset can find the page. The message carries
+The node implements the `headset/v1` contract for someone who is not wearing
+the headset. The Waldo simulation's `headset_teleop` panel reads its two
+topics: it offers the link that opens the page in the headset, and shows the
+headset's state beside it.
+
+The `page` topic says where the page is. Its message carries
 `urls`: the page's URLs, one per address of this machine, the outbound
 route first (empty when `https_host` is a loopback address or the machine
 has no network address). It goes out once the page is up, and the topic
-retains it, so a consumer that subscribes later reads it at once. The
-Waldo simulation's `headset_teleop` panel reads it and offers the link
-that opens the page in the headset.
+retains it, so a consumer that subscribes later reads it at once.
+
+The `state` topic says how far the headset is. It goes out once the page is up
+and at each change, and the topic retains the newest:
+
+| `state` | Meaning |
+| --- | --- |
+| `waiting` | No browser has the page open. |
+| `page_open` | A browser has the page open, and no headset session runs on it. |
+| `driving` | A headset session runs: its newest frame is at most `stale_timeout_s` old. |
+
+`page_open` does not say that a headset is there: a laptop that opens the page
+gives the same state, since no request tells the two apart for every headset.
+`driving` does not say that the robot moves: a hand drives only while its grip
+is held. The press on Start is not a session yet, since the browser may still
+ask for a permission: the state changes once the session gives the head or a
+controller a pose. A page is open while it holds one of the connections that it
+keeps to the node, so one of two open pages that closes changes nothing. A
+headset that is switched off closes nothing: the node ends its connections once
+they have answered nothing for 25 s.
 
 ### The chosen robot's sensors in a simulation
 

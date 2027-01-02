@@ -49,10 +49,13 @@ def wired(monkeypatch):
     )
     page = AsyncMock()
     monkeypatch.setattr(wiring.page, "publish_page", page)
+    state = AsyncMock()
+    monkeypatch.setattr(wiring.headset_state, "publish_state", state)
     return SimpleNamespace(
         session=session,
         health=health,
         page=page,
+        state=state,
         follow_chosen_robot=follow_chosen_robot,
     )
 
@@ -90,6 +93,14 @@ async def test_setup_announces_the_bound_page_and_starts_every_loop(wired):
         # bound.
         wired.page.assert_awaited_once()
         assert wired.page.await_args.args[2] == ["https://198.51.100.7:4443"]
+        # The headset's state is read from the session the node serves.
+        wired.state.assert_awaited_once()
+        read = wired.state.await_args.args[2]
+        wired.session.page_open.return_value = False
+        assert read() is wiring.headset_state.HeadsetState.WAITING
+        wired.session.page_open.return_value = True
+        wired.session.latest.return_value = None
+        assert read() is wiring.headset_state.HeadsetState.PAGE_OPEN
         # Without the status panel no video source is reserved; the session
         # starts with none and the cameras' panels are added as they bind.
         assert wiring.XrSession.call_args.kwargs["video_sources"] == {}

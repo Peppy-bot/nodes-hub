@@ -34,6 +34,8 @@ dev = [
     "pytest-asyncio>=0.25",
     "hypothesis>=6.100",
     "control_core_py_testing",
+    # The page's side of the session's socket.
+    "websockets>=15",
 ]
 
 [tool.pytest.ini_options]
