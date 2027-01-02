@@ -58,6 +58,7 @@ from xr_commander.grip_world import (
     CheckMove,
     CheckMoveInstance,
     Effect,
+    EndTakeOver,
     Event,
     Finished,
     FireGoal,
@@ -83,6 +84,7 @@ from xr_commander.grip_world import (
     StartRetry,
     StopMoves,
     TakeLease,
+    TakeOver,
     UnderOpen,
     Watch,
     WatchWrite,
@@ -99,6 +101,8 @@ class LeaseCalls(Protocol):
 
     async def take(self, robot: str) -> Outcome: ...
     async def release(self, robot: str) -> Outcome: ...
+    async def take_over(self, robot: str, number: int) -> Outcome: ...
+    async def end_take_over(self, robot: str, number: int) -> Outcome: ...
     async def check_move(
         self, *, robot: str | None = None, instance: str | None = None
     ) -> Outcome: ...
@@ -314,10 +318,14 @@ class Driver:
         match request:
             case TakeLease():
                 return await self._calls.take(robot)
+            case TakeOver(number=number):
+                return await self._calls.take_over(robot, number)
             case CheckMove():
                 return await self._calls.check_move(robot=robot)
             case ReleaseLease():
                 return await self._calls.release(robot)
+            case EndTakeOver(number=number):
+                return await self._calls.end_take_over(robot, number)
             case AcquireWrite(grip=grip, pin=pin):
                 return await self._access.acquire(grip, pin)
             case ReturnWrite(grant=grant):

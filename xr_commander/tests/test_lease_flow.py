@@ -62,6 +62,8 @@ from tests.helpers import (
     backbone_answers_stop,
     boot_clocked,
     daemon_answers_check_move,
+    daemon_answers_end_take_over,
+    daemon_answers_take_over,
     daemon_answers_release,
     daemon_answers_take,
     driven_by_other,
@@ -342,12 +344,11 @@ class Rig(TickedRig):
         await daemon_answers_take(self.daemon, ROBOT, refusal)
 
     async def answer_lease(self):
-        """The daemon's yes to the lease of the robot, or to its move while
-        another client has it open."""
+        """The daemon's yes to the lease of the robot, or to its take-over
+        while another client has it open."""
         if self.driver.world.fleet.view.leases:
-            request, responder = await self.daemon.check_move.next_request(CALL_S)
-            assert (request.instance, request.robot) == (None, ROBOT)
-            await responder.respond(check_move.ResponseData(refusal=None, revision=1))
+            number = self.driver.world.robot(ROBOT).take_overs
+            await daemon_answers_take_over(self.daemon, ROBOT, number)
         else:
             await self.answer_take()
 
@@ -850,11 +851,40 @@ def lend(r: Rig) -> None:
 def assert_one_admission(r: Rig, lent: bool) -> None:
     """The headset asked once for the robot, stopped its moves once, and
     keeps it."""
-    asked = r.daemon.check_move if lent else r.daemon.take
+    asked = r.daemon.take_over if lent else r.daemon.take
+    given_back = r.daemon.end_take_over if lent else r.daemon.release
     assert len(asked.captured()) == 1
     assert len(r.stops.captured()) == 1
-    assert r.daemon.release.captured() == []
+    assert given_back.captured() == []
     assert r.holds()
+
+
+async def test_a_robot_that_another_commander_has_taken_over_is_left_as_it_is_until_it_lets_go():
+    taken_over = (
+        f"robot `{ROBOT}` is taken over by `waldo_commander_inst` on `core` under the"
+        " name `driven by hand from Waldo`"
+    )
+    async with rig("pose_stream", "gripper_stream") as r:
+        lend(r)
+        r.hold(squeeze=True)
+        await r.tick()
+        await daemon_answers_take_over(r.daemon, ROBOT, 1, taken_over)
+        await r.refused(taken_over)
+        await r.tick(HELD_TICKS)
+        assert len(r.daemon.take_over.captured()) == 1
+        assert r.stops.captured() == []
+        assert r.driven(Hand.RIGHT) == []
+        # Once the other commander let go, a new squeeze drives from where the
+        # arm is now.
+        await r.release_grip()
+        r.arm_at = ELSEWHERE
+        await r.squeeze_and_take()
+        assert position_of(await received(r.wire)) == pytest.approx(0.4)
+        r.hold(squeeze=False)
+        await r.ticks_until(lambda: not r.holds())
+        await daemon_answers_end_take_over(r.daemon, ROBOT, 2)
+        assert r.driven(Hand.RIGHT) == []
+        assert r.daemon.take.captured() == r.daemon.release.captured() == []
 
 
 @EACH_SLOT

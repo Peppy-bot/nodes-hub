@@ -28,8 +28,10 @@ from peppygen.consumed_actions.recorder import (
     record_episode as recorder_record_episode,
 )
 from peppygen.consumed_services.fleet import check_move as fleet_check_move
+from peppygen.consumed_services.fleet import end_take_over as fleet_end_take_over
 from peppygen.consumed_services.fleet import release as fleet_release
 from peppygen.consumed_services.fleet import take as fleet_take
+from peppygen.consumed_services.fleet import take_over as fleet_take_over
 from peppygen.consumed_services.recorder import (
     finish_session as recorder_finish_session,
 )
@@ -237,6 +239,8 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
             node_runner,
             take_module=fleet_take,
             release_module=fleet_release,
+            take_over_module=fleet_take_over,
+            end_take_over_module=fleet_end_take_over,
             check_move_module=fleet_check_move,
             timing=fleet_timing,
         ),

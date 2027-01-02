@@ -107,8 +107,8 @@ can be linked to one robot and drive it in turn.
 
 - **Taking it.** A squeeze takes the arm and the gripper of its hand, both or
   neither, and one for the base takes the base. Each takes the robot's lease
-  first, or has the daemon check a take-over, then the write access, then
-  stops the planned moves in flight, and only then streams.
+  first, or takes the robot over, then the write access, then stops the planned
+  moves in flight, and only then streams.
 - **A device that another node drives.** The squeeze is refused at once, and
   the row of the hand or of the base names the node: `squeeze refused:
   policy_inst drives the right arm`, or `squeeze refused: navigator_inst
@@ -119,7 +119,7 @@ can be linked to one robot and drive it in turn.
 - **Giving it back.** A hand keeps its write access while its grip is held,
   and the base's stays while either grip is held on the base, the sticks at
   rest or not. After the let-go, the headset ends the release burst, gives the
-  write access back, and releases the lease last. A write access whose answer
+  write access back, and the lease or the take-over last. A write access whose answer
   comes after the grip was released goes back at once, and nothing moves.
 - **An end from outside.** When the device's node stops, or an operator frees
   the device (`peppy node free`), the headset lets go of what it drove with
@@ -154,9 +154,17 @@ outside any copy:
   clients see the lease in the fleet listing under the holder
   `headset_inst`, and each of their refusals names it.
 - **Take-over.** While the holder opened its lease for a take-over, such as a
-  suspended run, a squeeze asks the daemon whether the headset may move the
-  robot (`check_move`), stops the moves in flight and drives, with no lease
-  of its own. When the holder closes the lease, the headset lets go.
+  suspended run, a squeeze or a posture press takes the robot over
+  (`take_over`) in place of the lease, then takes the write access, stops the
+  moves in flight and drives. The take-over goes back (`end_take_over`) where
+  the lease would. When the holder closes the lease, the headset lets go.
+- **One person per robot.** The daemon lets one commander at a time take a
+  robot over. So while another commander, such as Waldo's hands and stick,
+  drives one arm of the robot, a squeeze for the other arm or for the base does
+  nothing, a posture press starts no move, and the row names that commander. It
+  is refused before the headset asks for a write access or a stop, so the other
+  commander drives on. Once that commander has let go of everything on the robot,
+  a new squeeze takes it over.
 - **The halt.** At `peppy stack halt` the lease ends, and the headset lets go
   as at a grip release: the release burst holds the arm where it is
   measured. Each squeeze and press then does nothing, and its row says why.
@@ -181,12 +189,16 @@ outside any copy:
   ends the last one, which the headset asks for again.
 - **Lost answers.** The headset releases the lease of a take whose answer
   does not come; the daemon refuses that release when the take never
-  reached it. When the fleet listing names the headset as the holder of a
-  robot it neither holds nor works on, such as a take the daemon served
-  after that release, the headset releases that lease too. A posture move
-  whose goal send or result is lost on the robot's backbone is stopped
-  before its lease is released. After a let-go, such as at a halt, it is
-  stopped too, unless another client holds the robot by then.
+  reached it. The headset numbers its take-overs of each robot, and ends the
+  newest one by its number, whether its answer came or not: the daemon then
+  refuses that take-over and each one before it, however late it reads them.
+  The daemon keeps this while the headset's `lease` goal runs, so the headset
+  ends the newest one again once a new goal runs. When the fleet listing names
+  the headset as the holder of a robot it neither holds nor works on, such as
+  a take the daemon served after that release, the headset releases that lease
+  too. A posture move whose goal send or result is lost on the robot's backbone
+  is stopped before its lease is released. After a let-go, such as at a halt,
+  it is stopped too, unless another client holds the robot by then.
 
 The headset's streams end with their write access, which goes back before the
 lease: a program that takes the lease finds no stream of the headset on the

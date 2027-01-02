@@ -3,26 +3,30 @@ facts, as one world that each event steps.
 
 A squeeze on a robot that the headset does not drive yet takes the robot.
 The headset takes its lease, or, while another client opened its lease for a
-take-over, asks the daemon whether it may move it. It then takes the write
-access of what the grip drives, which one node at a time has: a hand's arm
-and its gripper together, or the base. It then stops the planned moves in
-flight on the robot, and only then streams. A press of a posture button takes
-the robot and stops its moves the same way for the time of its move.
+take-over, takes the robot over, which the daemon refuses while another
+commander has it taken over. It then takes the write access of what the grip
+drives, which one node at a time has: a hand's arm and its gripper together,
+or the base. It then stops the planned moves in flight on the robot, and only
+then streams. A press of a posture button takes the robot and stops its moves
+the same way for the time of its move.
 
 The headset holds a robot while a hand drives its arm or its base, through
 the release burst of the last of them, and while a posture move of its own
-runs; then it releases the lease. The write access of a grip goes back after
-its release burst and before the lease. The headset lets go at once, as at a
-grip release, when its lease ends, at a halt, when the open lease it drives
-under closes or ends, and when a goal of the fleet ends. A lease that the
-newest listing shows the headset holding on a robot it neither holds nor
-works on is released, so a take the daemon served late does not stay with the
-headset. One squeeze is one claim: a squeeze held through a let-go of the
-chosen robot, a refusal, a change of robot, the loss of what it drives or a
-halt drives nothing until it is released. A write access that is refused, or
-that ends from outside, stops its own grip alone: a hand gives the other of
-its two back and drives neither until a new squeeze, and the other hand, the
-base, the lease and a posture move go on.
+runs; then it gives back the lease or the take-over. The write access of a
+grip goes back after its release burst and before these. The headset lets go
+at once, as at a grip release, when its lease ends, at a halt, when the open
+lease it drives under closes or ends, and when a goal of the fleet ends. A
+lease that the newest listing shows the headset holding on a robot it neither
+holds nor works on is released, so a take the daemon served late does not
+stay with the headset. No listing shows a take-over, so the headset ends its
+newest one, by its number, until the daemon answers that end under the goals
+that run: the daemon then refuses that take-over and each one before it,
+however late it reads them. One squeeze is one claim: a squeeze held through a
+let-go of the chosen robot, a refusal, a change of robot, the loss of what it
+drives or a halt drives nothing until it is released. A write access that is
+refused, or that ends from outside, stops its own grip alone: a hand gives the
+other of its two back and drives neither until a new squeeze, and the other
+hand, the base, the lease and a posture move go on.
 
 `step` is a pure function of the world and the event: the shell (`drive`)
 turns each effect into a call, a timer, a note or a refresh, and each
@@ -441,7 +445,7 @@ class TakeStage(StrEnum):
 
 @dataclass(frozen=True)
 class Take:
-    """An acquisition with no hold: `take(r)`, or `check_move(r)` under
+    """An acquisition with no hold: `take(r)`, or `take_over(r)` under
     another holder's open lease, then the write access of every pin of its
     requesters, then `stop(r)`."""
 
@@ -453,6 +457,8 @@ class Take:
     stage: TakeStage
     # None at `WRITE`, whose calls are the asked `Robot.writes`.
     call: int | None
+    # Whether its admit was answered: the headset has the lease, or has the
+    # robot taken over, as `mode` says.
     took: bool = False
 
 
@@ -520,6 +526,17 @@ class Release:
 
 
 @dataclass(frozen=True)
+class TakeOverEnd:
+    """`end_take_over(r)` of the take-over `number` and of each one before
+    it."""
+
+    id: int
+    call: int
+    number: int
+    generation: int
+
+
+@dataclass(frozen=True)
 class Confirm:
     """`check_move(r)` after a lease end, for the cause `why`."""
 
@@ -530,7 +547,7 @@ class Confirm:
     call: int
 
 
-Op = Take | Join | PostureStart | Release | Confirm
+Op = Take | Join | PostureStart | Release | TakeOverEnd | Confirm
 
 
 @dataclass(frozen=True)
@@ -578,12 +595,19 @@ class Robot:
     name: str
     hold: Hold | None = None
     op: Op | None = None
-    # Every write access asked, held or on its way back. The lease goes back
-    # after the last of them.
+    # Every write access asked, held or on its way back. The lease or the
+    # take-over goes back after the last of them.
     writes: tuple[Write, ...] = ()
     queue: tuple[Queued, ...] = ()
     release_owed: bool = False
-    # The timer of a release that waits for its `RetryDue`.
+    # How many take-overs of the robot the headset asked for: the number of
+    # the newest one.
+    take_overs: int = 0
+    # The newest take-over that the daemon starts no more, nor any one before
+    # it: it refused that one, or answered its end under the goals that run.
+    settled: int = 0
+    # The timer of a `Release` or a `TakeOverEnd` that waits for its
+    # `RetryDue`.
     retry: int | None = None
     # The call of a stop of a posture move that may run, outside the op slot.
     lost_stop: int | None = None
@@ -698,6 +722,14 @@ class TakeLease:
 
 
 @dataclass(frozen=True)
+class TakeOver:
+    """`take_over(r)`: the robot under another client's open lease, as the
+    headset's take-over `number` of it."""
+
+    number: int
+
+
+@dataclass(frozen=True)
 class CheckMove:
     """`check_move(r)`: whether the headset may move the robot."""
 
@@ -710,6 +742,14 @@ class StopMoves:
 @dataclass(frozen=True)
 class ReleaseLease:
     """`release(r)`: the lease of the robot goes back."""
+
+
+@dataclass(frozen=True)
+class EndTakeOver:
+    """`end_take_over(r)`: the headset's take-over `number` of the robot, and
+    each one before it, goes back."""
+
+    number: int
 
 
 @dataclass(frozen=True)
@@ -744,11 +784,13 @@ class FireGoal:
 
 CallRequest = (
     TakeLease
+    | TakeOver
     | CheckMove
     | AcquireWrite
     | ReturnWrite
     | StopMoves
     | ReleaseLease
+    | EndTakeOver
     | CheckMoveInstance
     | FireGoal
 )
@@ -809,7 +851,8 @@ class CallDone:
 
 @dataclass(frozen=True)
 class RetryDue:
-    """The timer `timer` of an unanswered release of `robot` ran out."""
+    """The timer `timer` of an unanswered `Release` or `TakeOverEnd` of
+    `robot` ran out."""
 
     robot: str
     timer: int
@@ -1360,15 +1403,17 @@ def _let_go_grips(world: World, r: str, why: str) -> tuple[World, Effects]:
     return world, effects
 
 
-def _request_of(op: Op) -> CallRequest:
-    """The request of the call `op` waits on, which it does at every stage
-    but `WRITE`."""
+def _request_of(world: World, r: str, op: Op) -> CallRequest:
+    """The request of the call that `op` of `r` waits on, which it does at
+    every stage but `WRITE`."""
     match op:
         case (
             Take(stage=TakeStage.ADMIT, mode=mode)
             | PostureStart(stage=PostureStage.ADMIT, mode=mode)
         ):
-            return CheckMove() if isinstance(mode, UnderOpen) else TakeLease()
+            if isinstance(mode, UnderOpen):
+                return TakeOver(world.robot(r).take_overs)
+            return TakeLease()
         case (
             Take(stage=TakeStage.STOP)
             | Join(stage=JoinStage.STOP)
@@ -1383,6 +1428,8 @@ def _request_of(op: Op) -> CallRequest:
             return FireGoal(label, target)
         case Release():
             return ReleaseLease()
+        case TakeOverEnd(number=number):
+            return EndTakeOver(number)
 
 
 def _why(request: CallRequest, outcome: CallOutcome) -> str:
@@ -1399,24 +1446,15 @@ def _why(request: CallRequest, outcome: CallOutcome) -> str:
             raise AssertionError("an answered call has no cause")
 
 
-def _op_mode(op: Take | Join | PostureStart | Confirm) -> Mode:
-    """The mode an op runs under: a `Confirm` runs under `Taken` only."""
-    return Taken() if isinstance(op, Confirm) else op.mode
-
-
-def _lost(world: World, r: str, op: Take | Join | PostureStart | Confirm) -> str | None:
-    """Why `op` may not go on: the goals it started under ended, the stack is
-    halted, or the open lease it drives under closed; None while it may."""
+def _lost(world: World, op: Take | Join | PostureStart | Confirm) -> str | None:
+    """Why `op` may not go on: the goals it started under ended, or the stack
+    is halted; None while it may. A listing that closes the open lease an op
+    drives under lets go of its robot."""
     fleet = world.fleet
     if op.generation != fleet.generation or not fleet.goals_run:
         return GOALS_ENDED
     view = fleet.listed()
-    if view.halted_by is not None:
-        return halt_reason(view.halted_by)
-    match _op_mode(op):
-        case UnderOpen(holder=holder) if not _open_by(view, r, holder):
-            return _open_lease_closed(holder)
-    return None
+    return None if view.halted_by is None else halt_reason(view.halted_by)
 
 
 def _call_done(
@@ -1463,7 +1501,9 @@ def _op_done(
         return _end_requesterless(world, r, op), ()
     if isinstance(op, Release):
         return _release_done(world, r, outcome)
-    lost = _lost(world, r, op)
+    if isinstance(op, TakeOverEnd):
+        return _take_over_end_done(world, r, op, outcome)
+    lost = _lost(world, op)
     moved = op.epoch != world.robot(r).epoch
     match op:
         case Take():
@@ -1479,15 +1519,21 @@ def _op_done(
 
 
 def _call_facts(world: World, r: str, op: Op, outcome: CallOutcome) -> World:
-    """The facts of a call, whatever its op's state. A `take(r)` that was
-    answered took the lease and owes no release, and one that may have
-    reached the daemon owes one."""
-    match _request_of(op), outcome:
+    """The facts of a call, whatever its op's state. An admit that was
+    answered got the headset the lease or the robot, and one of a lease owes
+    no release; a take of the lease that may have reached the daemon owes one.
+    A refused take-over is settled once each one before it is."""
+    robot = world.robot(r)
+    match _request_of(world, r, op), outcome:
         case TakeLease(), Answered():
-            world = _update_robot(world, r, op=replace(op, took=True))
-            return _update_robot(world, r, release_owed=False, retry=None)
+            took = replace(op, took=True)
+            return _update_robot(world, r, op=took, release_owed=False, retry=None)
         case TakeLease(), Unanswered() | Raised():
             return _owe_release(world, r)
+        case TakeOver(), Answered():
+            return _update_robot(world, r, op=replace(op, took=True), retry=None)
+        case TakeOver(number=number), Failed() if robot.settled + 1 == number:
+            return _update_robot(world, r, settled=number)
     return world
 
 
@@ -1495,16 +1541,18 @@ def _end_requesterless(world: World, r: str, op: Take | Join) -> World:
     """An acquisition with no requester left ends; a take that took the lease
     owes its release."""
     world = _update_robot(world, r, op=None)
-    if isinstance(op, Take) and op.took:
-        return _owe_release(world, r)
-    return world
+    return _owe_release(world, r) if _took_lease(op) else world
+
+
+def _took_lease(op: Take | Join | PostureStart) -> bool:
+    return not isinstance(op, Join) and op.took and isinstance(op.mode, Taken)
 
 
 def _call_next(world: World, r: str, op: Op) -> tuple[World, Effects]:
     """`op` at its next stage, with a new call of that stage's request."""
     world, call = _new_id(world)
     op = replace(op, call=call)
-    return _update_robot(world, r, op=op), (Call(r, call, _request_of(op)),)
+    return _update_robot(world, r, op=op), (Call(r, call, _request_of(world, r, op)),)
 
 
 def _uses(world: World, r: str, write: Write) -> bool:
@@ -1539,10 +1587,7 @@ def _take_writes(world: World, r: str, op: Take | Join) -> tuple[World, Effects]
     wait for each other, and for one stop of the moves."""
     if not op.requesters:
         return _end_requesterless(world, r, op), ()
-    lost = _lost(world, r, op)
-    if lost is not None:
-        assert isinstance(op, Take), "every loss lets go of a hold, and so of a join"
-        return _refuse_take(world, r, op, lost)
+    assert _lost(world, op) is None, "every loss lets go, and withdraws the requesters"
     asked: Effects = ()
     for requester in op.requesters:
         world, effects = _ask_writes(world, r, requester.grip)
@@ -1567,11 +1612,14 @@ def _take_done(
     lost: str | None,
     moved: bool,
 ) -> tuple[World, Effects]:
-    assert not moved, "a take runs with no hold, and a let-go withdraws its requesters"
-    if lost is not None:
-        return _refuse_take(world, r, op, lost)
+    assert lost is None and not moved, (
+        "a let-go withdraws the requesters of a take, and every loss lets go"
+    )
     if not isinstance(outcome, Answered):
-        return _refuse_take(world, r, op, _why(_request_of(op), outcome))
+        why = _why(_request_of(world, r, op), outcome)
+        world, effects = _refuse(world, r, op.requesters, why)
+        world = _update_robot(world, r, op=None)
+        return (_owe_release(world, r) if _took_lease(op) else world), effects
     if op.stage is TakeStage.ADMIT:
         op = replace(op, stage=TakeStage.WRITE, call=None)
         return _update_robot(world, r, op=op), ()
@@ -1580,12 +1628,6 @@ def _take_done(
     hold = Hold(op.mode, reasons, epoch)
     world = _update_robot(world, r, hold=hold, epoch=epoch, op=None)
     return _engage(world, r, op.requesters, epoch), ()
-
-
-def _refuse_take(world: World, r: str, op: Take, why: str) -> tuple[World, Effects]:
-    world, effects = _refuse(world, r, op.requesters, why)
-    world = _update_robot(world, r, op=None)
-    return (_owe_release(world, r) if op.took else world), effects
 
 
 def _join_done(
@@ -1600,7 +1642,7 @@ def _join_done(
         "a let-go withdraws the requesters of a join, and every loss lets go"
     )
     if not isinstance(outcome, Answered):
-        why = _why(_request_of(op), outcome)
+        why = _why(_request_of(world, r, op), outcome)
         world, effects = _refuse(world, r, op.requesters, why)
         return _update_robot(world, r, op=None), effects
     if op.stage is JoinStage.CHECK:
@@ -1616,7 +1658,7 @@ def _end_posture_start(
     """A posture start that ends before its hold: refused with `cause`; a
     take that took the lease owes its release."""
     world = _update_robot(world, r, op=None)
-    if op.took:
+    if _took_lease(op):
         world = _owe_release(world, r)
     world = _end_posture_move(world, op.id)
     return world, (Note(POSTURE_NOTE, _move_refused(op.label, cause)),)
@@ -1637,7 +1679,8 @@ def _posture_start_done(
         assert op.let_go is not None, "a let-go moved the posture start"
         return _end_posture_start(world, r, op, op.let_go)
     if not isinstance(outcome, Answered):
-        return _end_posture_start(world, r, op, _why(_request_of(op), outcome))
+        why = _why(_request_of(world, r, op), outcome)
+        return _end_posture_start(world, r, op, why)
     if op.stage is PostureStage.ADMIT:
         return _call_next(world, r, replace(op, stage=PostureStage.STOP))
     epoch = world.robot(r).epoch + 1
@@ -1673,7 +1716,7 @@ def _posture_goal_done(
         world = _end_posture_move(_update_robot(world, r, op=None), op.id)
         return world, cancelled + (Note(POSTURE_NOTE, _move_refused(op.label, cause)),)
     if not isinstance(outcome, Answered):
-        why = _why(_request_of(op), outcome)
+        why = _why(_request_of(world, r, op), outcome)
         world = _drop(world, r, POSTURE, op.epoch, by=op.id)
         world = _end_posture_move(_update_robot(world, r, op=None), op.id)
         return world, (Note(POSTURE_NOTE, _move_refused(op.label, why)),)
@@ -1702,8 +1745,28 @@ def _release_done(
         case Unanswered() | Raised():
             if not world.robot(r).release_owed:
                 return world, ()
-            world, timer = _new_id(world)
-            return _update_robot(world, r, retry=timer), (StartRetry(r, timer),)
+            return _start_retry(world, r)
+
+
+def _take_over_end_done(
+    world: World, r: str, op: TakeOverEnd, outcome: CallOutcome
+) -> tuple[World, Effects]:
+    """The daemon forgets the ended take-overs with the goals, so an answer
+    settles nothing once the goals `op` started under ended."""
+    world = _update_robot(world, r, op=None)
+    fleet = world.fleet
+    match outcome:
+        case Answered() | Failed():
+            if fleet.goals_run and op.generation == fleet.generation:
+                world = _update_robot(world, r, settled=op.number)
+            return world, ()
+        case Unanswered() | Raised():
+            return _start_retry(world, r)
+
+
+def _start_retry(world: World, r: str) -> tuple[World, Effects]:
+    world, timer = _new_id(world)
+    return _update_robot(world, r, retry=timer), (StartRetry(r, timer),)
 
 
 def _confirm_done(
@@ -1741,7 +1804,7 @@ def _running_acquisition(world: World, r: str) -> bool:
     return (
         isinstance(op, Take | Join)
         and op.epoch == robot.epoch
-        and _lost(world, r, op) is None
+        and _lost(world, op) is None
     )
 
 
@@ -1804,6 +1867,17 @@ def _mode_of(world: World, r: str) -> Mode:
     return Taken()
 
 
+def _start_admit(
+    world: World, r: str, op: Take | PostureStart
+) -> tuple[World, Effects]:
+    """`op` starts on `r` with its admit: the take of the lease, or the
+    headset's next take-over."""
+    if isinstance(op.mode, UnderOpen):
+        world = _update_robot(world, r, take_overs=world.robot(r).take_overs + 1)
+    world = _update_robot(world, r, op=op)
+    return world, (Call(r, op.call, _request_of(world, r, op)),)
+
+
 def _start_take(
     world: World, r: str, requesters: tuple[Requester, ...]
 ) -> tuple[World, Effects]:
@@ -1821,7 +1895,7 @@ def _start_take(
         TakeStage.ADMIT,
         call,
     )
-    return _update_robot(world, r, op=op), (Call(r, call, _request_of(op)),)
+    return _start_admit(world, r, op)
 
 
 def _start_join(
@@ -1912,7 +1986,7 @@ def _start_posture(
         PostureStage.ADMIT,
         call,
     )
-    return _update_robot(world, r, op=op), (Call(r, call, _request_of(op)),)
+    return _start_admit(world, r, op)
 
 
 def _press_refusal(world: World, label: str, inputs: PressInputs) -> str | None:
@@ -2070,19 +2144,21 @@ def _return_writes(world: World) -> tuple[World, Effects]:
     return world, effects
 
 
-def _release_due(world: World, robot: Robot) -> bool:
+def _gives_back(world: World, robot: Robot) -> bool:
+    """Whether the lease or the take-over of `robot` may go back now: a
+    listing stands, so the goals run."""
     return (
-        robot.release_owed
-        and robot.hold is None
+        robot.hold is None
         and not robot.writes
         and robot.retry is None
-        and world.fleet.goals_run
+        and world.fleet.view is not None
     )
 
 
 def _next_op(world: World, r: str) -> tuple[World, Effects]:
     """The acquisition of `r` at its `WRITE` stage goes on; `r`'s queue's head
-    starts while no op runs; with an empty queue, an owed release."""
+    starts while no op runs; with an empty queue, an owed release, or the end
+    of the newest take-over until it is settled."""
     robot = world.robot(r)
     op = robot.op
     if isinstance(op, Take | Join) and op.stage in (TakeStage.WRITE, JoinStage.WRITE):
@@ -2098,12 +2174,19 @@ def _next_op(world: World, r: str) -> tuple[World, Effects]:
         world, started = _start_queued(world, r, robot.queue[0])
         world, after = _next_op(world, r)
         return world, started + after
-    if not _release_due(world, robot):
+    if not _gives_back(world, robot):
         return world, ()
-    world, call, release_id = _new_call_and_op(world)
-    release = Release(release_id, call)
-    world = _update_robot(world, r, op=release, release_seq=world.listing_seq)
-    return world, (Call(r, call, ReleaseLease()),)
+    if robot.release_owed:
+        world, call, release_id = _new_call_and_op(world)
+        release = Release(release_id, call)
+        world = _update_robot(world, r, op=release, release_seq=world.listing_seq)
+        return world, (Call(r, call, ReleaseLease()),)
+    if robot.settled < robot.take_overs:
+        world, call, end_id = _new_call_and_op(world)
+        end = TakeOverEnd(end_id, call, robot.take_overs, world.fleet.generation)
+        world = _update_robot(world, r, op=end)
+        return world, (Call(r, call, EndTakeOver(end.number)),)
+    return world, ()
 
 
 def _reconcile(world: World) -> World:
@@ -2250,17 +2333,28 @@ def _let_go_of_every_robot(
 
 def _clear_owed(world: World) -> World:
     """No robot owes a release or waits on a retry: the end of the lease goal
-    ended every lease the headset held under it."""
+    ended every lease the headset held under it. The daemon forgets the
+    take-overs that the headset ended under it, so none is settled."""
     robots = tuple(
-        replace(robot, release_owed=False, retry=None) for robot in world.robots
+        replace(robot, release_owed=False, settled=0, retry=None)
+        for robot in world.robots
     )
     return replace(world, robots=robots)
 
 
+def _mode_now(robot: Robot) -> Mode | None:
+    """How the headset drives `robot`, or is about to, None while it does
+    neither."""
+    if robot.hold is not None:
+        return robot.hold.mode
+    return robot.op.mode if isinstance(robot.op, Take | PostureStart) else None
+
+
 def _listing(world: World, view: FleetView) -> tuple[World, Effects]:
-    """A listing: a halt's start lets go of every robot; otherwise each hold
-    under an open lease that the listing does not show open by its holder
-    lets go, and each other hold settles its pending lease end."""
+    """A listing: a halt's start lets go of every robot; otherwise each robot
+    that the headset drives or is about to drive under an open lease, which
+    the listing does not show open by its holder, is let go, and each other
+    hold settles its pending lease end."""
     fleet = world.fleet
     assert fleet.goals_run, "a listing comes after the goals' status says they run"
     starts = view.halted_by is not None and not fleet.halted
@@ -2273,16 +2367,12 @@ def _listing(world: World, view: FleetView) -> tuple[World, Effects]:
         )
         return _interrupt(world, Hand), effects
     effects: Effects = ()
-    for r in tuple(robot.name for robot in world.robots if robot.hold is not None):
-        match world.robot(r).hold.mode:
+    for robot in world.robots:
+        r = robot.name
+        match _mode_now(robot):
             case UnderOpen(holder=holder) if not _open_by(view, r, holder):
-                world, let_go = _let_go(
-                    world,
-                    r,
-                    _open_lease_closed(holder),
-                    release=False,
-                    cancel_goal=True,
-                )
+                why = _open_lease_closed(holder)
+                world, let_go = _let_go(world, r, why, release=False, cancel_goal=True)
             case _:
                 world, let_go = _settle(world, r, view)
         effects += let_go

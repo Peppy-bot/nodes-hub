@@ -36,12 +36,13 @@ from hypothesis import event, settings
 from hypothesis import strategies as st
 from hypothesis.stateful import (
     RuleBasedStateMachine,
+    initialize,
     precondition,
     rule,
     run_state_machine_as_test,
 )
 
-from tests.daemon_book import Daemon
+from tests.daemon_book import DIRECTOR_CLOSED, OTHER_COMMANDER, Daemon, TakeOver
 from tests.follower_model import (
     MAX_DELIVERY_DELAY_NS,
     REPORT_PERIOD_NS,
@@ -132,6 +133,7 @@ from xr_commander.grip_world import (
     Slot,
     Take,
     TakeStage,
+    UnderOpen,
     World,
     driven_pins,
     pin_on,
@@ -217,6 +219,8 @@ class CallKind(StrEnum):
 
     TAKE = "take"
     RELEASE = "release"
+    TAKE_OVER = "take_over"
+    END_TAKE_OVER = "end_take_over"
     CHECK_MOVE = "check_move"
     CHECK_INSTANCE = "check_move_instance"
     ACQUIRE = "acquire"
@@ -238,13 +242,16 @@ class Answer(StrEnum):
 
 
 # The answers each call may get: a stop names its own cause when it gets no
-# answer, the return of a write access is refused by nobody, and a goal's
-# result comes or does not.
+# answer, the return of a write access is refused by nobody, the end of a
+# take-over only by a daemon that runs no lease goal of the headset, which the
+# book says, and a goal's result comes or does not.
 CALL_ANSWERS = (Answer.ANSWERED, Answer.FAILED, Answer.UNANSWERED, Answer.RAISED)
 ANSWERS: Mapping[CallKind, tuple[Answer, ...]] = MappingProxyType(
     {
         CallKind.TAKE: CALL_ANSWERS,
         CallKind.RELEASE: CALL_ANSWERS,
+        CallKind.TAKE_OVER: CALL_ANSWERS,
+        CallKind.END_TAKE_OVER: (Answer.ANSWERED, Answer.UNANSWERED, Answer.RAISED),
         CallKind.CHECK_MOVE: CALL_ANSWERS,
         CallKind.CHECK_INSTANCE: CALL_ANSWERS,
         CallKind.ACQUIRE: CALL_ANSWERS,
@@ -258,8 +265,8 @@ ANSWERS: Mapping[CallKind, tuple[Answer, ...]] = MappingProxyType(
 
 @dataclass(frozen=True)
 class CallOf:
-    """What a waiting call names: its kind, and its robot, instance, posture,
-    pin or grant."""
+    """What a waiting call names: its kind, and its robot, robot and number of
+    a take-over, instance, posture, pin or grant."""
 
     kind: CallKind
     names: Hashable
@@ -274,6 +281,13 @@ class CallsOnCue(OnCue):
 
     async def release(self, robot: str) -> Outcome:
         return await self.wait_for_answer(CallOf(CallKind.RELEASE, robot))
+
+    async def take_over(self, robot: str, number: int) -> Outcome:
+        return await self.wait_for_answer(CallOf(CallKind.TAKE_OVER, (robot, number)))
+
+    async def end_take_over(self, robot: str, number: int) -> Outcome:
+        named = CallOf(CallKind.END_TAKE_OVER, (robot, number))
+        return await self.wait_for_answer(named)
 
     async def check_move(
         self, *, robot: str | None = None, instance: str | None = None
@@ -666,6 +680,9 @@ class DriverTraces(RuleBasedStateMachine):
         self.writers: dict[Device, FakeGrant | str] = {}
         # How many of the lease calls `check_access` read.
         self.lease_calls_read = 0
+        # The robot and the number of each take-over that broke off and that
+        # the daemon has yet to read.
+        self.late_take_overs: tuple[tuple[str, int], ...] = ()
 
     def new_slot(self) -> NoWireSlot:
         """The slot of the machine's stream, empty."""
@@ -822,12 +839,16 @@ class DriverTraces(RuleBasedStateMachine):
         return stops + calls
 
     def give(self, call: WaitingCall, answer: Answer) -> None:
-        """`call` gets `answer`; a take or a release the daemon serves moves
-        its book, and one its book refuses is refused. An acquire that the
-        daemon of its device serves grants a free device alone, and a return
-        goes on whatever its answer."""
+        """`call` gets `answer`; a lease call the daemon serves moves its
+        book, and one its book refuses is refused. A take-over with no answer
+        was served, and its answer lost; the daemon reads one that broke off
+        later. An acquire that the daemon of its
+        device serves grants a free device alone, and a return goes on
+        whatever its answer."""
         if call.kind is CallKind.GIVE_BACK:
             self.turn_ends(call.names)
+        if (call.kind, answer) == (CallKind.TAKE_OVER, Answer.RAISED):
+            self.late_take_overs += (call.names,)
         match call.kind, answer:
             case _, Answer.RAISED:
                 call.fake.throw(call.index, RuntimeError(f"the {call.kind} broke off"))
@@ -850,6 +871,14 @@ class DriverTraces(RuleBasedStateMachine):
                 self.served(call, book)
             case CallKind.RELEASE, Answer.ANSWERED:
                 self.served(call, self.daemon.release(call.names))
+            case CallKind.TAKE_OVER, Answer.ANSWERED:
+                self.served(call, self.taken_over(*call.names))
+            case CallKind.TAKE_OVER, Answer.UNANSWERED:
+                self.set_book(self.taken_over(*call.names) or self.daemon)
+                call.fake.answer(call.index, Unanswered())
+            case CallKind.END_TAKE_OVER, Answer.ANSWERED:
+                ended = self.daemon.end_take_over(*call.names)
+                self.served(call, ended if self.goals_run else None)
             case CallKind.ACQUIRE, Answer.ANSWERED:
                 call.fake.answer(call.index, self.acquired(call.names))
             case CallKind.GIVE_BACK, Answer.ANSWERED:
@@ -863,9 +892,24 @@ class DriverTraces(RuleBasedStateMachine):
             case _:
                 raise AssertionError(f"a {call.kind} takes no answer {answer}")
 
+    def taken_over(self, robot: str, number: int) -> Daemon | None:
+        """The book once the daemon read the headset's take-over `number` of
+        `robot`, None for one it refuses."""
+        return self.daemon.take_over(robot, number, goals_down=not self.goals_run)
+
+    @precondition(lambda self: self.late_take_overs)
+    @rule(data=st.data())
+    def daemon_reads_a_late_take_over(self, data: st.DataObject) -> None:
+        """The daemon reads a take-over of the headset that broke off."""
+        late = data.draw(st.sampled_from(self.late_take_overs), label="take-over")
+        self.late_take_overs = tuple(
+            kept for kept in self.late_take_overs if kept != late
+        )
+        self.act(lambda: self.set_book(self.taken_over(*late) or self.daemon))
+
     def served(self, call: WaitingCall, book: Daemon | None) -> None:
-        """A take or a release the daemon served: its answer and the book
-        after it, or its refusal when the book is None."""
+        """A lease call the daemon served: its answer and the book after it,
+        or its refusal when the book is None."""
         if book is None:
             call.fake.answer(call.index, Failed(f"the daemon refused the {call.kind}"))
             return
@@ -943,8 +987,8 @@ class DriverTraces(RuleBasedStateMachine):
         stop of the grip goes out, and the grip drives, only with the write
         access of all its pins; the headset has no write access that the grip
         does not drive or ask for, so one of two goes back once the other is
-        refused; and the lease of a robot goes back only once the write
-        access of each of its devices did."""
+        refused; and the lease or the take-over of a robot goes back only
+        once the write access of each of its devices did."""
         world = self.driver.world
         phase = world.grips.of(self.grip).phase
         used = (
@@ -967,15 +1011,41 @@ class DriverTraces(RuleBasedStateMachine):
         assert not idle, f"the write access: {idle!r} kept by a grip that is {phase}"
         written = {self.robot_of[grant.device] for grant in self.grants()}
         for call, _answer in self.calls.calls[self.lease_calls_read :]:
-            assert call.kind is not CallKind.RELEASE or call.names not in written, (
-                f"the lease: {call.names} goes back before its write access"
+            match call:
+                case CallOf(CallKind.RELEASE, robot):
+                    given_back = robot
+                case CallOf(CallKind.END_TAKE_OVER, (robot, _number)):
+                    given_back = robot
+                case _:
+                    continue
+            assert given_back not in written, (
+                f"the {call.kind}: {given_back} goes back before its write access"
             )
         self.lease_calls_read = len(self.calls.calls)
 
+    def check_take_overs(self) -> None:
+        """One person per robot, after a rule: the headset holds a robot under
+        an open lease only while it has the robot taken over, and has none
+        taken over that it neither holds nor works on, unless the end waits
+        for a write access, a retry or a listing."""
+        world = self.driver.world
+        for robot in (world.robot(name) for name in ROBOTS):
+            if robot.hold is not None and isinstance(robot.hold.mode, UnderOpen):
+                assert self.daemon.headset_has(robot.name), (
+                    f"the take-over: {robot!r} with {self.daemon.take_overs!r}"
+                )
+            end_waits = robot.settled < robot.take_overs and (
+                robot.writes or robot.retry is not None or world.fleet.view is None
+            )
+            if robot.hold is None and robot.op is None and not end_waits:
+                assert not self.daemon.headset_has(robot.name), (
+                    f"the take-over: {robot.name} stays with the headset"
+                )
+
     def set_book(self, book: Daemon) -> None:
-        """The daemon's book becomes `book`, its change listed while the
-        goals run, inside the run of a rule."""
-        changed = book != self.daemon
+        """The daemon's book becomes `book`, a change of its revision listed
+        while the goals run, inside the run of a rule."""
+        changed = book.revision != self.daemon.revision
         self.daemon = book
         if changed and self.goals_run:
             self.listing()
@@ -1460,6 +1530,7 @@ class BaseTraces(DriverTraces):
         self.base_phase = phase
         self.answered = None
         self.check_access()
+        self.check_take_overs()
 
     # The frame.
 
@@ -1631,20 +1702,25 @@ class BaseTraces(DriverTraces):
             if self.goals_run:
                 self.act(self.listing)
 
+    @initialize(
+        opened=st.sets(st.sampled_from(ROBOTS)), driven=st.sets(st.sampled_from(ROBOTS))
+    )
+    def leases_open_at_the_start(self, opened: set[str], driven: set[str]) -> None:
+        """The director has the robots `opened` for a take-over, and the other
+        commander drives the ones of them in `driven`. The drawn rules alone
+        seldom get to a drive under an open lease."""
+        for robot in sorted(opened):
+            self.change_book(*self.daemon.director_opens(robot))
+        for robot in sorted(opened & driven):
+            self.another_commander_has(robot)
+
     def openable(self) -> list[str]:
-        """Each robot whose lease no client holds, while the stack is not
-        halted."""
-        if self.daemon.halted_by is not None:
-            return []
-        return [robot for robot in ROBOTS if robot not in self.daemon.leases]
+        """Each robot whose lease the director can open."""
+        return [robot for robot in ROBOTS if self.daemon.openable(robot)]
 
     def closable(self) -> list[str]:
         """Each robot whose lease another client holds open."""
-        return [
-            robot
-            for robot in ROBOTS
-            if (lease := self.daemon.leases.get(robot)) is not None and lease.open
-        ]
+        return [robot for robot in ROBOTS if self.daemon.is_open(robot)]
 
     @precondition(lambda self: self.daemon.halted_by is None)
     @rule()
@@ -1661,18 +1737,51 @@ class BaseTraces(DriverTraces):
     @precondition(lambda self: self.openable())
     @rule(data=st.data())
     def open_lease(self, data: st.DataObject) -> None:
-        """The director takes the lease of a free robot, then opens it for a
-        take-over."""
+        """The director takes the lease of a free robot, or has it, then opens
+        it for a take-over."""
         robot = data.draw(st.sampled_from(self.openable()), label="robot")
         self.change_book(*self.daemon.director_opens(robot))
 
     @precondition(lambda self: self.closable())
-    @rule(data=st.data())
-    def close_lease(self, data: st.DataObject) -> None:
-        """Another client closes its open lease of a robot."""
+    @rule(data=st.data(), again=st.booleans())
+    def close_lease(self, data: st.DataObject, again: bool) -> None:
+        """The director closes its open lease of a robot, and opens it again at
+        once when `again`."""
         robot = data.draw(st.sampled_from(self.closable()), label="robot")
-        closed = replace(self.daemon.leases[robot], open=False)
-        self.change_book(self.daemon.with_lease(robot, closed))
+        closed = self.daemon.with_lease(robot, DIRECTOR_CLOSED)
+        self.change_book(closed, *(closed.director_opens(robot) if again else ()))
+
+    def open_to_another_commander(self) -> list[str]:
+        """Each robot of an open lease that nobody has taken over."""
+        return [robot for robot in ROBOTS if self.daemon.open_to_take_over(robot)]
+
+    def taken_over_by_another_commander(self) -> list[str]:
+        """Each robot that the other commander has taken over."""
+        return [
+            robot
+            for robot in self.daemon.take_overs
+            if not self.daemon.headset_has(robot)
+        ]
+
+    @precondition(lambda self: self.open_to_another_commander())
+    @rule(data=st.data())
+    def another_commander_takes_over(self, data: st.DataObject) -> None:
+        """The other commander takes a robot of an open lease over."""
+        robots = st.sampled_from(self.open_to_another_commander())
+        self.another_commander_has(data.draw(robots, label="robot"))
+
+    def another_commander_has(self, robot: str) -> None:
+        """The daemon's book with `robot` taken over by the other commander."""
+        book = self.daemon.with_take_over(robot, TakeOver(OTHER_COMMANDER, 1))
+        self.act(lambda: self.set_book(book))
+
+    @precondition(lambda self: self.taken_over_by_another_commander())
+    @rule(data=st.data())
+    def another_commander_lets_go(self, data: st.DataObject) -> None:
+        """The other commander ends its take-over of a robot."""
+        robots = st.sampled_from(self.taken_over_by_another_commander())
+        robot = data.draw(robots, label="robot")
+        self.act(lambda: self.set_book(self.daemon.with_take_over(robot, None)))
 
     @precondition(lambda self: self.goals_run)
     @rule(robot=st.sampled_from(ROBOTS))
@@ -1691,9 +1800,9 @@ class BaseTraces(DriverTraces):
     @precondition(lambda self: self.goals_run)
     @rule()
     def goals_end(self) -> None:
-        """A goal of the fleet ends, and every lease of the headset with
-        it."""
-        self.daemon = self.daemon.without_leases_of(HEADSET)
+        """A goal of the fleet ends, and every lease and take-over of the
+        headset with it."""
+        self.daemon = self.daemon.lease_goal_of_the_headset_ends()
 
         def end() -> None:
             self.driver.goals_ended(CHANGES_ENDED)

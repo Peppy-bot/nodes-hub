@@ -1,13 +1,14 @@
 """The daemon's book as the stream traces keep it, by
-`book.rs`'s rules: who halted the stack, each robot's lease and the book's
-revision, which each change moves on; how the daemon serves a take and a
-release of the headset; the listing of the book, and what a listing tells of
-a lease and of a confirm's settle."""
+`book.rs`'s rules: who halted the stack, each robot's lease, who has a robot
+of an open lease taken over, and the book's revision, which each change that
+the listing shows moves on; how the daemon serves the lease calls of the
+headset; the listing of the book, and what a listing tells of a lease and of
+a confirm's settle."""
 
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 
 from tests.helpers import DIRECTOR, DIRECTOR_LEASE, FIRST_REVISION, HEADSET, fleet_view
@@ -15,8 +16,11 @@ from xr_commander.fleet import LEASE_NAME, FleetView, Holder, Lease
 
 # The headset's lease of a robot, once the daemon served its take.
 HEADSET_LEASE = Lease(HEADSET, LEASE_NAME, open=False)
-# The director's lease of a robot, opened for a take-over.
+# The director's lease of a robot, before and once it opens it for a take-over.
+DIRECTOR_CLOSED = Lease(DIRECTOR, DIRECTOR_LEASE, open=False)
 DIRECTOR_OPEN = Lease(DIRECTOR, DIRECTOR_LEASE, open=True)
+# The other commander of the stack, which drives the same robots.
+OTHER_COMMANDER = Holder("waldo_commander_inst", HEADSET.core_node)
 
 
 def leased_by(view: FleetView | None, robot: str, holder: Holder) -> bool:
@@ -55,28 +59,51 @@ class Settle:
         return None, (None if leased_by(view, robot, HEADSET) else self.epoch)
 
 
+def without(kept: Mapping[str, object], robot: str) -> dict[str, object]:
+    """`kept` with no entry of `robot`."""
+    return {name: value for name, value in kept.items() if name != robot}
+
+
+@dataclass(frozen=True)
+class TakeOver:
+    """The take-over `number` of `client` under another client's open
+    lease."""
+
+    client: Holder
+    number: int
+
+
 @dataclass(frozen=True)
 class Daemon:
-    """The daemon's book: who halted the stack, the lease of each robot, and
-    its revision."""
+    """The daemon's book: who halted the stack, the lease of each robot, its
+    revision, the take-over of each robot whose lease is open, and the newest
+    take-over of each robot that the headset ended."""
 
     halted_by: str | None
     leases: Mapping[str, Lease]
     revision: int
+    take_overs: Mapping[str, TakeOver]
+    ended: Mapping[str, int]
 
     @classmethod
     def start(cls) -> Daemon:
         """The book of the first listing: no halt and no lease."""
-        return cls(None, MappingProxyType({}), FIRST_REVISION)
+        nothing = MappingProxyType({})
+        return cls(None, nothing, FIRST_REVISION, nothing, nothing)
 
     def with_lease(self, robot: str, lease: Lease | None) -> Daemon:
-        """The book with `lease` as `robot`'s, none for None; a change moves
-        the revision on."""
+        """The book with `lease` as `robot`'s, none for None; a change ends
+        the take-over under the lease before, and moves the revision on."""
         if self.leases.get(robot) == lease:
             return self
-        others = {name: kept for name, kept in self.leases.items() if name != robot}
+        others = without(self.leases, robot)
         leases = others if lease is None else {**others, robot: lease}
-        return Daemon(self.halted_by, MappingProxyType(leases), self.revision + 1)
+        return replace(
+            self,
+            leases=MappingProxyType(leases),
+            revision=self.revision + 1,
+            take_overs=MappingProxyType(without(self.take_overs, robot)),
+        )
 
     def without_lease_of(self, robot: str, holder: Holder) -> Daemon:
         """The book with `holder`'s lease of `robot` ended."""
@@ -85,32 +112,48 @@ class Daemon:
             return self
         return self.with_lease(robot, None)
 
-    def without_leases_of(self, holder: Holder) -> Daemon:
-        """The book with every lease of `holder` ended, as the end of its
-        lease goal ends them."""
+    def lease_goal_of_the_headset_ends(self) -> Daemon:
+        """The book with every lease and take-over of the headset ended."""
         book = self
         for robot in sorted(self.leases):
-            book = book.without_lease_of(robot, holder)
-        return book
+            book = book.without_lease_of(robot, HEADSET)
+        kept = {
+            robot: take_over
+            for robot, take_over in book.take_overs.items()
+            if take_over.client != HEADSET
+        }
+        return replace(
+            book, take_overs=MappingProxyType(kept), ended=MappingProxyType({})
+        )
 
     def director_opens(self, robot: str) -> tuple[Daemon, ...]:
-        """The book after each change of the director's take-over lease of the
-        free `robot`: its take, then its open."""
-        assert self.halted_by is None and robot not in self.leases, (
-            "the director takes and opens the lease of a free robot of a stack"
-            " that is not halted"
+        """The book after each change as the director opens its lease of
+        `robot`: the take of a free robot, then the open."""
+        assert self.openable(robot), (
+            "the director takes the lease of a free robot of a stack that is not"
+            " halted, and opens a lease of its own"
         )
-        taken = self.with_lease(robot, Lease(DIRECTOR, DIRECTOR_LEASE, open=False))
-        return taken, taken.with_lease(robot, DIRECTOR_OPEN)
+        taken = self.with_lease(robot, DIRECTOR_CLOSED)
+        opened = taken.with_lease(robot, DIRECTOR_OPEN)
+        return (opened,) if taken is self else (taken, opened)
+
+    def openable(self, robot: str) -> bool:
+        """Whether the director can open a lease of `robot`: no client holds
+        it, or the director holds it closed, and the stack is not halted."""
+        free = self.leases.get(robot, DIRECTOR_CLOSED) == DIRECTOR_CLOSED
+        return free and self.halted_by is None
 
     def halt(self, by: str) -> tuple[Daemon, ...]:
         """The book after each change of a halt by `by`: its start, with
-        every lease kept, then an end of each lease, each with the book
-        empty."""
+        every lease kept and every take-over ended, then an end of each lease,
+        each with the book empty."""
         assert self.halted_by is None, "a halt starts while the stack runs"
-        start = Daemon(by, self.leases, self.revision + 1)
+        nothing = MappingProxyType({})
+        start = replace(
+            self, halted_by=by, revision=self.revision + 1, take_overs=nothing
+        )
         ends = tuple(
-            Daemon(by, MappingProxyType({}), start.revision + count)
+            replace(start, leases=nothing, revision=start.revision + count)
             for count in range(1, len(self.leases) + 1)
         )
         return start, *ends
@@ -118,7 +161,7 @@ class Daemon:
     def cleared(self) -> Daemon:
         """The book once the halt is cleared."""
         assert self.halted_by is not None, "a clear ends a halt"
-        return Daemon(None, self.leases, self.revision + 1)
+        return replace(self, halted_by=None, revision=self.revision + 1)
 
     def take(self, robot: str, *, goals_down: bool) -> Daemon | None:
         """The book once the daemon serves a take of `robot` by the headset,
@@ -137,6 +180,49 @@ class Daemon:
         if lease is None or lease.holder != HEADSET:
             return None
         return self.with_lease(robot, None)
+
+    def is_open(self, robot: str) -> bool:
+        """Whether the director holds the lease of `robot` open."""
+        return self.leases.get(robot) == DIRECTOR_OPEN
+
+    def open_to_take_over(self, robot: str) -> bool:
+        """Whether the lease of `robot` is open and nobody has the robot taken
+        over."""
+        return self.is_open(robot) and robot not in self.take_overs
+
+    def with_take_over(self, robot: str, take_over: TakeOver | None) -> Daemon:
+        """The book with `take_over` as `robot`'s, none for None, which the
+        listing does not show."""
+        others = without(self.take_overs, robot)
+        kept = others if take_over is None else {**others, robot: take_over}
+        return replace(self, take_overs=MappingProxyType(kept))
+
+    def take_over(self, robot: str, number: int, *, goals_down: bool) -> Daemon | None:
+        """The book once the daemon serves take-over `number` of `robot` by
+        the headset, which keeps the newest number, None for one it refuses:
+        while the headset's goals are down, the lease of the robot is not
+        open, the other commander has the robot taken over, or the headset
+        ended that take-over."""
+        free = self.open_to_take_over(robot) or self.headset_has(robot)
+        if goals_down or not free or number <= self.ended.get(robot, 0):
+            return None
+        if self.headset_has(robot):
+            number = max(number, self.take_overs[robot].number)
+        return self.with_take_over(robot, TakeOver(HEADSET, number))
+
+    def end_take_over(self, robot: str, number: int) -> Daemon:
+        """The book once the daemon serves the end of the headset's take-over
+        `number` of `robot` and of each one before it."""
+        ended = MappingProxyType({**self.ended, robot: number})
+        book = replace(self, ended=ended)
+        if not self.headset_has(robot) or self.take_overs[robot].number > number:
+            return book
+        return book.with_take_over(robot, None)
+
+    def headset_has(self, robot: str) -> bool:
+        """Whether the headset has `robot` taken over."""
+        take_over = self.take_overs.get(robot)
+        return take_over is not None and take_over.client == HEADSET
 
     def view(self, robots: Iterable[str]) -> FleetView:
         """The listing of the book, with `robots` listed."""
