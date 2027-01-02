@@ -261,9 +261,12 @@ async def test_a_session_starts_with_its_first_tracked_frame(tmp_path):
         await send_frames([head_at(0.0), controller("right", squeezing=True)])
         frame = session.latest()
         assert frame.hand(Hand.RIGHT).squeezing
-        # The page after its session, before the next one starts.
+        # The session ends with the grip held: the hand is let go at once, and
+        # the page's frames do not count as the session's.
         await send_frames(waiting)
-        assert session.latest() is frame
+        ended = session.latest()
+        assert not ended.hands
+        assert ended.received_monotonic_s == frame.received_monotonic_s
 
 
 async def test_a_connection_ends_when_the_browsers_machine_falls_silent(tmp_path):

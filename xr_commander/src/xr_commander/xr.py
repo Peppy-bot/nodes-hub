@@ -14,6 +14,7 @@ import socket
 import threading
 import time
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from pathlib import Path
 
 import teleop_xr
@@ -149,15 +150,21 @@ class XrSession:
     def _on_xr_update(self, _pose, message) -> None:
         devices = (message or {}).get("devices") or []
         hands = parse_hands(devices)
-        if not hands and not head_tracked(devices):
-            return
-        frame = XrFrame(received_monotonic_s=MACHINE_CLOCK.monotonic(), hands=hands)
+        in_session = bool(hands) or head_tracked(devices)
         with self._lock:
-            self._latest = frame
+            if in_session:
+                self._latest = XrFrame(
+                    received_monotonic_s=MACHINE_CLOCK.monotonic(), hands=hands
+                )
+            elif self._latest is not None:
+                # The session is over: its last grip is let go at once, not
+                # once the frame that carried it is stale.
+                self._latest = replace(self._latest, hands={})
 
     def latest(self) -> XrFrame | None:
         """The newest frame that a headset session sent, None before the
-        first."""
+        first. It carries no hand once the page sends frames without a
+        session."""
         with self._lock:
             return self._latest
 
