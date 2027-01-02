@@ -189,14 +189,16 @@ outside any copy:
   ends the last one, which the headset asks for again.
 - **Lost answers.** The headset releases the lease of a take whose answer
   does not come; the daemon refuses that release when the take never
-  reached it. The headset numbers its take-overs of each robot, and ends one
-  whose answer does not come by its number: the daemon then refuses that
-  take-over, however late it reads it. When the fleet listing names the headset as the holder of a
-  robot it neither holds nor works on, such as a take the daemon served
-  after that release, the headset releases that lease too. A posture move
-  whose goal send or result is lost on the robot's backbone is stopped
-  before its lease is released. After a let-go, such as at a halt, it is
-  stopped too, unless another client holds the robot by then.
+  reached it. The headset numbers its take-overs of each robot, and ends the
+  newest one by its number, whether its answer came or not: the daemon then
+  refuses that take-over and each one before it, however late it reads them.
+  The daemon keeps this while the headset's `lease` goal runs, so the headset
+  ends the newest one again once a new goal runs. When the fleet listing names
+  the headset as the holder of a robot it neither holds nor works on, such as
+  a take the daemon served after that release, the headset releases that lease
+  too. A posture move whose goal send or result is lost on the robot's backbone
+  is stopped before its lease is released. After a let-go, such as at a halt,
+  it is stopped too, unless another client holds the robot by then.
 
 The headset's streams end with their write access, which goes back before the
 lease: a program that takes the lease finds no stream of the headset on the

@@ -199,12 +199,15 @@ class Daemon:
 
     def take_over(self, robot: str, number: int, *, goals_down: bool) -> Daemon | None:
         """The book once the daemon serves take-over `number` of `robot` by
-        the headset, None for one it refuses: while the headset's goals are
-        down, the lease of the robot is not open, the other commander has the
-        robot taken over, or the headset ended that take-over."""
+        the headset, which keeps the newest number, None for one it refuses:
+        while the headset's goals are down, the lease of the robot is not
+        open, the other commander has the robot taken over, or the headset
+        ended that take-over."""
         free = self.open_to_take_over(robot) or self.headset_has(robot)
         if goals_down or not free or number <= self.ended.get(robot, 0):
             return None
+        if self.headset_has(robot):
+            number = max(number, self.take_overs[robot].number)
         return self.with_take_over(robot, TakeOver(HEADSET, number))
 
     def end_take_over(self, robot: str, number: int) -> Daemon:

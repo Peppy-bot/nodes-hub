@@ -43,7 +43,6 @@ from xr_commander.grip_world import (
     Changed,
     CheckMove,
     CheckMoveInstance,
-    Claim,
     Confirm,
     EndTakeOver,
     Engaged,
@@ -282,11 +281,6 @@ def phase(world: World, grip=LEFT):
 
 def must_release(world: World, hand=LEFT) -> bool:
     return world.hands.of(hand).must_release
-
-
-def owes_lease(world: World, robot: str) -> bool:
-    """Whether `robot` owes the daemon a lease the headset may hold."""
-    return Claim.LEASE in world.robot(robot).owed
 
 
 def taken(world: World, grip=LEFT, robot=ALPHA, **given) -> World:
@@ -1126,7 +1120,7 @@ def test_a_take_that_raised_owes_a_release():
     world, _ = tick(listed_world(ALPHA), LEFT)
     world, effects = answer(world, ALPHA, Raised(RAISED))
     assert notes(effects) == [(LEFT, f"squeeze refused: {RAISED}")]
-    assert owes_lease(world, ALPHA)
+    assert world.robot(ALPHA).release_owed
     assert calls(effects) == [(ALPHA, ReleaseLease)]
 
 
@@ -1141,7 +1135,7 @@ def test_an_answered_take_clears_the_release_owed_and_its_retry():
         Tick(LEFT, inputs(LEFT)),
     )
     world, _ = answer(world, ALPHA)
-    assert not owes_lease(world, ALPHA)
+    assert not world.robot(ALPHA).release_owed
     assert world.robot(ALPHA).retry is None
     world, effects = step(world, RetryDue(ALPHA, timer))
     assert calls(effects) == []
@@ -1151,7 +1145,7 @@ def test_an_unanswered_take_owes_a_release():
     world, _ = tick(listed_world(ALPHA), LEFT)
     world, effects = answer(world, ALPHA, Unanswered())
     assert notes(effects) == [(LEFT, "squeeze refused: the daemon did not answer")]
-    assert owes_lease(world, ALPHA)
+    assert world.robot(ALPHA).release_owed
     assert calls(effects) == [(ALPHA, ReleaseLease)]
 
 
@@ -1184,7 +1178,7 @@ def test_nothing_owes_a_release_while_the_goals_do_not_run():
     world, _ = tick(listed_world(ALPHA), LEFT)
     world, _ = run(world, *GOALS_END)
     world, answered = answer(world, ALPHA, Unanswered())
-    assert not owes_lease(world, ALPHA)
+    assert not world.robot(ALPHA).release_owed
     world, again = run(
         world,
         GoalsStarted(2),
@@ -1481,7 +1475,7 @@ def test_the_end_of_a_posture_move_a_join_stops_releases_nothing():
     )
     hold = world.robot(ALPHA).hold
     assert hold.has(LEFT) and not hold.has(POSTURE)
-    assert not owes_lease(world, ALPHA)
+    assert not world.robot(ALPHA).release_owed
     world, engaged = answer(world, ALPHA)
     assert isinstance(phase(world), Engaged)
     assert ReleaseLease not in [kind for _, kind in calls(effects + engaged)]
@@ -1709,7 +1703,7 @@ def test_a_release_starts_once_a_taken_hold_ends_and_its_write_access_is_back():
     world, _ = tick(taken(listed_world(ALPHA)), LEFT, left=RELEASED)
     world, _ = step(world, Streamed(LEFT, False))
     assert world.robot(ALPHA).hold is None
-    assert owes_lease(world, ALPHA)
+    assert world.robot(ALPHA).release_owed
     world, effects = give_back(world, ALPHA)
     assert calls(effects) == [(ALPHA, ReleaseLease)]
     assert isinstance(world.robot(ALPHA).op, Release)
@@ -1720,7 +1714,7 @@ def test_a_release_starts_once_a_taken_hold_ends_and_its_write_access_is_back():
 )
 def test_an_answered_or_refused_release_clears_the_release_owed(outcome):
     world, effects = answer(release_running(), ALPHA, outcome)
-    assert not owes_lease(world, ALPHA)
+    assert not world.robot(ALPHA).release_owed
     assert world.robot(ALPHA).op is None
     assert calls(effects) == []
 
@@ -1732,7 +1726,7 @@ def test_an_unanswered_or_raised_release_starts_a_retry_timer(outcome):
     world, effects = answer(release_running(), ALPHA, outcome)
     timer = timer_of(effects)
     assert world.robot(ALPHA).retry == timer
-    assert owes_lease(world, ALPHA)
+    assert world.robot(ALPHA).release_owed
     assert calls(effects) == []
 
 
@@ -1746,7 +1740,7 @@ def test_an_unanswered_release_after_the_owed_release_cleared_starts_no_timer():
 def test_a_listing_that_names_the_headset_on_a_robot_it_does_not_hold_releases_it():
     world, effects = step(listed_world(ALPHA), listing_of(ALPHA, leases=MINE))
     assert calls(effects) == [(ALPHA, ReleaseLease)]
-    assert owes_lease(world, ALPHA)
+    assert world.robot(ALPHA).release_owed
     assert world.robot(ALPHA).release_seq == world.listing_seq == 2
 
 
@@ -1754,7 +1748,7 @@ def test_a_lease_named_by_the_listing_alone_is_released():
     leases = {BRAVO: Lease(HEADSET, LEASE_NAME, open=False)}
     world, effects = step(listed_world(ALPHA), listing_of(ALPHA, leases=leases))
     assert calls(effects) == [(BRAVO, ReleaseLease)]
-    assert owes_lease(world, BRAVO)
+    assert world.robot(BRAVO).release_owed
 
 
 def test_a_take_served_after_its_refused_release_is_released_at_the_listing_that_shows_it():
@@ -1763,7 +1757,7 @@ def test_a_take_served_after_its_refused_release_is_released_at_the_listing_that
     assert calls(released) == [(ALPHA, ReleaseLease)]
     # The daemon had not served the take yet: the release is refused.
     world, _ = answer(world, ALPHA, Failed("alpha is not leased by the headset"))
-    assert not owes_lease(world, ALPHA)
+    assert not world.robot(ALPHA).release_owed
     world, effects = step(world, listing_of(ALPHA, leases=MINE))
     assert calls(effects) == [(ALPHA, ReleaseLease)]
 
@@ -1777,7 +1771,7 @@ def test_a_listing_from_before_a_releases_effect_gives_one_more_release():
     # The daemon refuses the spare release, and no newer listing asks again.
     world, effects = answer(world, ALPHA, Failed("alpha is not leased by the headset"))
     assert calls(effects) == []
-    assert not owes_lease(world, ALPHA)
+    assert not world.robot(ALPHA).release_owed
 
 
 def _reconciled_beside_a_hold():
@@ -1812,10 +1806,10 @@ def test_the_reconcile_releases_nothing_beside_a_hold_an_op_a_retry_or_at_a_halt
     reach,
 ):
     world, listing = reach()
-    owed = owes_lease(world, ALPHA)
+    owed = world.robot(ALPHA).release_owed
     world, effects = step(world, listing)
     assert (ALPHA, ReleaseLease) not in calls(effects)
-    assert owes_lease(world, ALPHA) is owed
+    assert world.robot(ALPHA).release_owed is owed
 
 
 def test_the_reconcile_waits_for_the_first_listing_after_the_goals_start():
@@ -1867,7 +1861,7 @@ def test_a_refused_confirm_lets_go_with_no_release():
     world, effects = answer(world, ALPHA, Failed("not the headset's"))
     assert notes(effects) == [(ROBOT_NOTE, "let go of alpha: the lease ended")]
     assert world.robot(ALPHA).hold is None
-    assert not owes_lease(world, ALPHA)
+    assert not world.robot(ALPHA).release_owed
     assert calls(effects) == []
 
 
@@ -1880,7 +1874,7 @@ def test_an_unanswered_or_raised_confirm_lets_go_and_releases(outcome, why):
     world, _ = lease_ended(taken(listed_world(ALPHA)))
     world, effects = answer(world, ALPHA, outcome)
     assert notes(effects) == [(ROBOT_NOTE, f"let go of alpha: {why}")]
-    assert owes_lease(world, ALPHA)
+    assert world.robot(ALPHA).release_owed
     assert calls(effects) == [], "the burst runs under the lease"
     world, _ = step(world, Streamed(LEFT, False))
     world, effects = give_back(world, ALPHA)
@@ -1952,14 +1946,14 @@ def _owed_beside_an_open_hold() -> tuple[World, int]:
 def test_an_owed_release_starts_only_with_no_hold_no_retry_and_an_empty_queue():
     world, effects = answer(release_running(), ALPHA, Unanswered())
     timer = timer_of(effects)
-    assert owes_lease(world, ALPHA)
+    assert world.robot(ALPHA).release_owed
     assert world.robot(ALPHA).op is None
     assert calls(effects) == []
     world, effects = step(world, RetryDue(ALPHA, timer))
     assert calls(effects) == [(ALPHA, ReleaseLease)]
     world, timer = _owed_beside_an_open_hold()
     world, beside = step(world, RetryDue(ALPHA, timer))
-    assert owes_lease(world, ALPHA)
+    assert world.robot(ALPHA).release_owed
     assert calls(beside) == []
     world, _ = run(
         world, Tick(LEFT, inputs(LEFT, left=RELEASED)), Streamed(LEFT, False)
@@ -1971,7 +1965,7 @@ def test_an_owed_release_starts_only_with_no_hold_no_retry_and_an_empty_queue():
 def test_a_queued_request_takes_before_an_owed_release():
     world, _ = lease_ended(taken(listed_world(ALPHA)))
     world = released(world)
-    assert owes_lease(world, ALPHA)
+    assert world.robot(ALPHA).release_owed
     world, _ = tick(world, RIGHT)
     world, effects = answer(world, ALPHA, Failed("not the headset's"))
     assert calls(effects) == [(ALPHA, TakeLease)]
@@ -1980,7 +1974,7 @@ def test_a_queued_request_takes_before_an_owed_release():
 def test_a_release_never_queues():
     world, _ = lease_ended(taken(listed_world(ALPHA)))
     world = released(world)
-    assert owes_lease(world, ALPHA)
+    assert world.robot(ALPHA).release_owed
     assert world.robot(ALPHA).queue == ()
     world, effects = answer(world, ALPHA, Failed("not the headset's"))
     assert calls(effects) == [(ALPHA, ReleaseLease)]
@@ -2205,7 +2199,7 @@ def test_a_let_go_releases_a_taken_hold_only_when_asked(outcome, owed):
     world, _ = lease_ended(taken(listed_world(ALPHA)))
     world, _ = answer(world, ALPHA, outcome)
     assert world.robot(ALPHA).hold is None
-    assert owes_lease(world, ALPHA) is owed
+    assert world.robot(ALPHA).release_owed is owed
 
 
 def test_a_let_go_drops_the_queued_requests_posture_starts_and_confirms():
@@ -2262,7 +2256,7 @@ def test_a_halt_start_lets_go_of_every_robot():
         world.robot(r).epoch == before.robot(r).epoch + 1 for r in EVERY_ROBOT
     )
     assert notes(effects) == [(ROBOT_NOTE, f"let go of alpha: {HALTED}")]
-    assert owes_lease(world, BRAVO)
+    assert world.robot(BRAVO).release_owed
     assert world.robot(BRAVO).retry == timer
     world, retried = step(world, RetryDue(BRAVO, timer))
     assert calls(retried) == [(BRAVO, ReleaseLease)]
@@ -2297,13 +2291,13 @@ def test_the_end_of_the_goals_lets_go_and_clears_every_release_owed_retry_and_th
         world.robot(r).epoch == before.robot(r).epoch + 1 for r in EVERY_ROBOT
     )
     assert notes(effects) == [(ROBOT_NOTE, f"let go of alpha: {CHANGES_ENDED}")]
-    assert not owes_lease(world, BRAVO)
+    assert not world.robot(BRAVO).release_owed
     assert world.robot(BRAVO).retry is None
     assert world.fleet.view is None
     world, retried = step(world, RetryDue(BRAVO, timer))
     assert retried == ()
     world, stopped = answer(world, ECHO)
-    assert not owes_lease(world, ECHO)
+    assert not world.robot(ECHO).release_owed
     assert calls(stopped) == []
 
 
@@ -2331,7 +2325,7 @@ def _owed_at_shutdown() -> World:
 def test_shutdown_starts_no_release(reach, owed):
     world, effects = step(reach(), Shutdown())
     assert world.robot(ALPHA).hold is None
-    assert owes_lease(world, ALPHA) is owed
+    assert world.robot(ALPHA).release_owed is owed
     assert calls(effects) == []
     assert world.robot(ALPHA).op is None
 
@@ -2342,15 +2336,15 @@ def test_a_drop_of_the_last_reason_ends_the_hold_and_owes_a_release_of_a_taken_l
     robot = world.robot(ALPHA)
     assert robot.hold is None
     assert robot.epoch == before.robot(ALPHA).epoch + 1
-    assert robot.owed == {Claim.LEASE}
+    assert robot.release_owed
     assert calls(effects) == [(ALPHA, ReturnWrite)]
 
 
-def test_a_drop_under_an_open_lease_owes_the_take_over_and_no_lease():
+def test_a_drop_under_an_open_lease_owes_no_release():
     world, _ = tick(taken(listed_world(ALPHA, leases=OPEN)), LEFT, left=RELEASED)
     world, effects = step(world, Streamed(LEFT, False))
     assert world.robot(ALPHA).hold is None
-    assert world.robot(ALPHA).owed == {Claim.TAKE_OVER}
+    assert not world.robot(ALPHA).release_owed
     assert calls(effects) == [(ALPHA, ReturnWrite)]
 
 
@@ -3434,27 +3428,32 @@ def test_the_take_over_ends_once_every_write_access_is_back():
     assert requests(retried) == [EndTakeOver(1)]
     world, ended = answer(world, ALPHA)
     assert requests(ended) == []
-    assert world.robot(ALPHA).owed == frozenset()
+    assert world.robot(ALPHA).op is None
 
 
+@pytest.mark.parametrize("halts", [False, True], ids=["a release", "a halt"])
 @pytest.mark.parametrize(
     "outcome", [Unanswered(), Raised(RAISED)], ids=["unanswered", "raised"]
 )
-def test_a_take_over_with_no_answer_is_ended_by_its_number(outcome):
+def test_a_take_over_with_no_answer_is_ended_with_the_newest_one(outcome, halts):
+    """The daemon could start the first one once the lease is open again after
+    the halt."""
     world, _ = tick(listed_world(ALPHA, leases=OPEN), LEFT)
     world, ending = answer(world, ALPHA, outcome)
     assert requests(ending) == [EndTakeOver(1)]
     world, _ = tick(world, LEFT, left=RELEASED)
     world, _ = tick(world, LEFT)
     world, second = answer(world, ALPHA, Unanswered())
-    assert requests(second) == [TakeOver(2)], "a request goes before what is owed"
+    assert requests(second) == [TakeOver(2)], "a request goes before the end"
     for _ in ("the take-over", "the write access", "the stop"):
         world, _ = answer(world, ALPHA)
     assert isinstance(phase(world), Engaged)
-    assert world.robot(ALPHA).owed == frozenset()
+    if halts:
+        world, _ = step(world, halt(ALPHA))
+        assert world.robot(ALPHA).hold is None
     world, _ = let_go(world, LEFT, frozenset({ALPHA_ARM}))
     world, ending = give_back(world, ALPHA)
-    assert requests(ending) == [EndTakeOver(2)], "which ends the first one too"
+    assert requests(ending) == [EndTakeOver(2)]
 
 
 @pytest.mark.parametrize(
@@ -3482,11 +3481,42 @@ def test_a_take_over_answered_after_its_goals_ended_is_ended_once_they_run_again
     assert requests(again) == [EndTakeOver(1)]
 
 
-@pytest.mark.parametrize("ends", [(halt(ALPHA),), GOALS_END], ids=["a halt", "the goals"])
-def test_a_take_over_that_ended_with_a_halt_or_the_goals_owes_nothing(ends):
-    world, _ = run(taken(listed_world(ALPHA, leases=OPEN)), *ends)
-    assert world.robot(ALPHA).hold is None
-    assert world.robot(ALPHA).owed == frozenset()
+@pytest.mark.parametrize(
+    ("answered_first", "outcome"),
+    [
+        (True, Answered(None)),
+        (False, Answered(None)),
+        (False, Failed("no lease goal runs")),
+    ],
+    ids=["answered", "answered after the end", "refused after the end"],
+)
+def test_the_newest_take_over_is_ended_again_once_the_goals_run_again(
+    answered_first, outcome
+):
+    """The daemon forgets which take-overs the headset ended when the goals
+    end, so an answer that it gave before says nothing of the goals that run
+    next."""
+    world = claimed(*HAND_CLAIM, leases=OPEN)
+    world, _ = let_go(world, *HAND_CLAIM)
+    world, ending = give_back(world, ALPHA)
+    assert requests(ending) == [EndTakeOver(1)]
+    if answered_first:
+        world, _ = answer(world, ALPHA, outcome)
+    world, ended = run(world, *GOALS_END)
+    assert requests(ended) == []
+    if not answered_first:
+        world, late = answer(world, ALPHA, outcome)
+        assert requests(late) == []
+    world, again = run(
+        world,
+        GoalsStarted(2),
+        GoalsStatusChanged(Following()),
+        listing_of(ALPHA, leases=OPEN),
+    )
+    assert requests(again) == [EndTakeOver(1)]
+    world, ended = answer(world, ALPHA)
+    assert requests(ended) == []
+    assert world.robot(ALPHA).op is None
 
 
 REOPENED = pytest.mark.parametrize(
@@ -3524,7 +3554,7 @@ def test_a_take_under_an_open_lease_that_closes_drives_nothing_and_gives_back_wh
     assert requests(closing + after)[-1] == EndTakeOver(1)
     assert StopMoves() not in requests(closing + after)
     assert world.robot(ALPHA) == Robot(
-        ALPHA, epoch=world.robot(ALPHA).epoch, take_overs=1
+        ALPHA, epoch=world.robot(ALPHA).epoch, take_overs=1, settled=1
     )
 
 

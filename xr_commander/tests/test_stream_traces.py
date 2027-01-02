@@ -242,15 +242,16 @@ class Answer(StrEnum):
 
 
 # The answers each call may get: a stop names its own cause when it gets no
-# answer, the return of a write access is refused by nobody, and a goal's
-# result comes or does not.
+# answer, the return of a write access is refused by nobody, the end of a
+# take-over only by a daemon that runs no lease goal of the headset, which the
+# book says, and a goal's result comes or does not.
 CALL_ANSWERS = (Answer.ANSWERED, Answer.FAILED, Answer.UNANSWERED, Answer.RAISED)
 ANSWERS: Mapping[CallKind, tuple[Answer, ...]] = MappingProxyType(
     {
         CallKind.TAKE: CALL_ANSWERS,
         CallKind.RELEASE: CALL_ANSWERS,
         CallKind.TAKE_OVER: CALL_ANSWERS,
-        CallKind.END_TAKE_OVER: CALL_ANSWERS,
+        CallKind.END_TAKE_OVER: (Answer.ANSWERED, Answer.UNANSWERED, Answer.RAISED),
         CallKind.CHECK_MOVE: CALL_ANSWERS,
         CallKind.CHECK_INSTANCE: CALL_ANSWERS,
         CallKind.ACQUIRE: CALL_ANSWERS,
@@ -679,6 +680,9 @@ class DriverTraces(RuleBasedStateMachine):
         self.writers: dict[Device, FakeGrant | str] = {}
         # How many of the lease calls `check_access` read.
         self.lease_calls_read = 0
+        # The robot and the number of each take-over that broke off and that
+        # the daemon has yet to read.
+        self.late_take_overs: tuple[tuple[str, int], ...] = ()
 
     def new_slot(self) -> NoWireSlot:
         """The slot of the machine's stream, empty."""
@@ -837,11 +841,14 @@ class DriverTraces(RuleBasedStateMachine):
     def give(self, call: WaitingCall, answer: Answer) -> None:
         """`call` gets `answer`; a lease call the daemon serves moves its
         book, and one its book refuses is refused. A take-over with no answer
-        was served, and its answer lost. An acquire that the daemon of its
+        was served, and its answer lost; the daemon reads one that broke off
+        later. An acquire that the daemon of its
         device serves grants a free device alone, and a return goes on
         whatever its answer."""
         if call.kind is CallKind.GIVE_BACK:
             self.turn_ends(call.names)
+        if (call.kind, answer) == (CallKind.TAKE_OVER, Answer.RAISED):
+            self.late_take_overs += (call.names,)
         match call.kind, answer:
             case _, Answer.RAISED:
                 call.fake.throw(call.index, RuntimeError(f"the {call.kind} broke off"))
@@ -889,6 +896,16 @@ class DriverTraces(RuleBasedStateMachine):
         """The book once the daemon read the headset's take-over `number` of
         `robot`, None for one it refuses."""
         return self.daemon.take_over(robot, number, goals_down=not self.goals_run)
+
+    @precondition(lambda self: self.late_take_overs)
+    @rule(data=st.data())
+    def daemon_reads_a_late_take_over(self, data: st.DataObject) -> None:
+        """The daemon reads a take-over of the headset that broke off."""
+        late = data.draw(st.sampled_from(self.late_take_overs), label="take-over")
+        self.late_take_overs = tuple(
+            kept for kept in self.late_take_overs if kept != late
+        )
+        self.act(lambda: self.set_book(self.taken_over(*late) or self.daemon))
 
     def served(self, call: WaitingCall, book: Daemon | None) -> None:
         """A lease call the daemon served: its answer and the book after it,
@@ -1009,14 +1026,18 @@ class DriverTraces(RuleBasedStateMachine):
     def check_take_overs(self) -> None:
         """One person per robot, after a rule: the headset holds a robot under
         an open lease only while it has the robot taken over, and has none
-        taken over that it neither holds, works on nor owes."""
+        taken over that it neither holds nor works on, unless the end waits
+        for a write access, a retry or a listing."""
         world = self.driver.world
         for robot in (world.robot(name) for name in ROBOTS):
             if robot.hold is not None and isinstance(robot.hold.mode, UnderOpen):
                 assert self.daemon.headset_has(robot.name), (
                     f"the take-over: {robot!r} with {self.daemon.take_overs!r}"
                 )
-            if robot.hold is None and robot.op is None and not robot.owed:
+            end_waits = robot.settled < robot.take_overs and (
+                robot.writes or robot.retry is not None or world.fleet.view is None
+            )
+            if robot.hold is None and robot.op is None and not end_waits:
                 assert not self.daemon.headset_has(robot.name), (
                     f"the take-over: {robot.name} stays with the headset"
                 )
